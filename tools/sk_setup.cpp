@@ -451,7 +451,10 @@ int main(int argc, char** argv) {
     std::string cli_dir;
     bool cli_mode = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--game-dir" && i + 1 < argc) {
+        if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
+            std::cout << "Usage: sk_setup [--game-dir <dossier_dump_vita>] [--cli]\n";
+            return 0;
+        } else if (std::string(argv[i]) == "--game-dir" && i + 1 < argc) {
             cli_dir = argv[++i];
         } else if (std::string(argv[i]) == "--cli") {
             cli_mode = true;

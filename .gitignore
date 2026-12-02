@@ -15,6 +15,7 @@ generated/
 
 # Build & runtime outputs
 build/
+dist/
 captures/
 sk_config.json
 *.ppm
