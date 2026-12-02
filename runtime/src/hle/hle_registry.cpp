@@ -1497,7 +1497,10 @@ static uint32_t g_display_queue_cb_size = 0;
     });
 
     register_handler(0x37691BF8, "SceLibc", "__stack_chk_fail", [](CPUContext* ctx, PALMemory& mem) {
-        std::cerr << "[FATAL STACK CHK FAIL] __stack_chk_fail appelé !\n";
+        std::cerr << "[FATAL STACK CHK FAIL] __stack_chk_fail appelé ! lr=0x" << std::hex << ctx->r[14]
+                  << " sp=0x" << ctx->r[13] << " tid=0x" << ctx->thread_id
+                  << " r0=0x" << ctx->r[0] << " r1=0x" << ctx->r[1]
+                  << " r2=0x" << ctx->r[2] << " r3=0x" << ctx->r[3] << std::dec << "\n";
         std::abort();
     });
 

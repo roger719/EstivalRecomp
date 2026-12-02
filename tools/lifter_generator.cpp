@@ -2338,6 +2338,25 @@ int main(int argc, char** argv) {
                         post_reg = capstone_reg_to_index(dt.operands[mem_idx + 1].reg);
                     }
                     bool is_dup_all = (di.op_str.find("[]") != std::string::npos);
+                    // Capstone 4/5 often leaves vector_index == -1 on vldN/vstN {dX[lane]} -> parse [lane] inside {...}
+                    if (!is_dup_all) {
+                        auto lbrace = di.op_str.find('{');
+                        auto rbrace = di.op_str.find('}');
+                        if (lbrace != std::string::npos && rbrace != std::string::npos && rbrace > lbrace) {
+                            std::string reglist = di.op_str.substr(lbrace + 1, rbrace - lbrace - 1);
+                            size_t pos = 0;
+                            size_t ridx = 0;
+                            while ((pos = reglist.find('[', pos)) != std::string::npos) {
+                                auto endb = reglist.find(']', pos + 1);
+                                if (endb != std::string::npos && endb > pos + 1) {
+                                    int lane = std::atoi(reglist.substr(pos + 1, endb - pos - 1).c_str());
+                                    if (ridx < d_lanes.size() && d_lanes[ridx] < 0) d_lanes[ridx] = lane;
+                                    ridx++;
+                                }
+                                pos = (endb != std::string::npos) ? endb + 1 : reglist.size();
+                            }
+                        }
+                    }
                     bool is_single_lane = (!is_dup_all && d_lanes[0] >= 0);
                     const char* read_fn = (elem_bits == 8) ? "mem.read8" : (elem_bits == 16) ? "mem.read16" : (elem_bits == 32) ? "mem.read32" : "mem.read64";
                     const char* write_fn = (elem_bits == 8) ? "mem.write8" : (elem_bits == 16) ? "mem.write16" : (elem_bits == 32) ? "mem.write32" : "mem.write64";
