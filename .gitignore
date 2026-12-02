@@ -1,0 +1,48 @@
+# Proprietary game data & user saves (NEVER commit or distribute)
+game_data/
+savedata/
+savedata_backups/
+input.elf
+*.elf
+*.bin
+*.vpk
+*.usm
+*.awb
+
+# Auto-generated C++ lifted from user's own eboot.bin (NEVER commit)
+generated/
+
+# Build & runtime outputs
+build/
+captures/
+sk_config.json
+*.ppm
+*.bmp
+*.log
+
+# External / scratch / IDE files
+tools/Vita3K/
+tools/vita-headers/
+tools/vita-toolchain-master/
+tools/vita-toolchain.zip
+tools/psvpfstools/
+tools/libtomcrypt/
+tools/vita_inspect
+tools/extract_game.sh
+tools/fself_unmake_tool.cpp
+tools/ExportManifestScript.java
+tools/SceGxm.json
+tools/SceGxm.yml
+tools/db.json
+tools/db.yml
+tools/nids.json
+tools/*.zip
+tests/test_pal_memory
+ghidra_proj/
+archive_mocks/
+__pycache__/
+.idea/
+.vscode/
+.clangd
+*.py
+!tools/parse_nids.py
