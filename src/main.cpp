@@ -11,6 +11,7 @@
 #include "cpu_context.h"
 #include "pal/pal_memory.h"
 #include "hle/hle_registry.h"
+#include "hle/mod_manager.h"
 #include "gpu/gpu_renderer.h"
 #include "nlohmann/json.hpp"
 #include "recomp_decls.h"
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
     std::cout << "=================================================================\n\n";
 
     // Step 1: Réserver l'arène 4 Go via PALMemory
+    ModManager::instance().scan_and_load("mods");
     PALMemory mem;
     g_main_mem = &mem;
     if (!mem.reserve_arena()) {

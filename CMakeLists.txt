@@ -47,6 +47,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/dispatch_table.cpp")
         src/main.cpp
         runtime/src/pal/pal_memory.cpp
         runtime/src/hle/hle_registry.cpp
+        runtime/src/hle/mod_manager.cpp
         runtime/src/gpu/gpu_renderer.cpp
         runtime/src/gpu/overlay_menu.cpp
         PROPERTIES COMPILE_FLAGS "-O2"
@@ -63,6 +64,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/dispatch_table.cpp")
         generated/dispatch_table.cpp
         runtime/src/pal/pal_memory.cpp
         runtime/src/hle/hle_registry.cpp
+        runtime/src/hle/mod_manager.cpp
         runtime/src/gpu/gpu_renderer.cpp
         runtime/src/gpu/overlay_menu.cpp
         ${RECOMP_CHUNKS}

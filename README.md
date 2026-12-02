@@ -49,6 +49,7 @@ cmake --build build --target vita_inspect lifter_generator sk_setup -j$(nproc)
   - Résolution de fenêtre & Plein écran (`F11`)
   - Framerate cible (`30 / 60 / 120 / Illimité`, ou `F5`) & VSync
   - Overlay **Performances (FPS)** en jeu
+  - Gestionnaire de **mods PS Vita (`rePatch`)** : placez vos dossiers de mods dans `mods/<NomDuMod>/` (format `rePatch/<TitleID>/...` ou dossiers `tpk/`/`sound/`/`Movie/` directs) puis activez/désactivez-les directement depuis le menu en jeu (sans jamais modifier les fichiers originaux).
   - Gestionnaire de sauvegardes (créer, restaurer, supprimer un backup, réinitialiser `savedata/`)
 - **Manette** : support SDL2 GameController natif.
 - **Clavier (AZERTY)** : `Z/Q/S/D` (stick gauche), Flèches (D-Pad), `K` (Croix), `L` (Rond), `J` (Carré), `I` (Triangle), `A/E` (L/R), `Entrée` (Start), `Échap/Tab` (Select).

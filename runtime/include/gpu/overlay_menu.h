@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include "hle/mod_manager.h"
 
 struct OverlaySettings {
     float render_scale = 2.0f;    // 1.0, 1.5, 2.0, 3.0, 4.0
@@ -47,6 +48,7 @@ public:
 
 private:
     void refresh_backups();
+    void refresh_mods();
     void create_backup();
     void restore_selected_backup();
     void delete_selected_backup();
@@ -66,6 +68,9 @@ private:
     std::vector<std::string> m_backups;
     int m_backup_idx = 0;
     std::string m_active_save_info;
+
+    std::vector<ModEntry> m_mods;
+    int m_mod_idx = 0;
 
     // OpenGL resources (100% pure OpenGL 3.30 Core, portable to Switch)
     uint32_t m_prog = 0;

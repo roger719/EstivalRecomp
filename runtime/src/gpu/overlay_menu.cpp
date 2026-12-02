@@ -120,7 +120,7 @@ static const uint32_t kResW[] = {960, 1280, 1600, 1920, 2560, 3840};
 static const uint32_t kResH[] = {544, 720,  900,  1080, 1440, 2160};
 static const uint32_t kFps[]  = {30, 60, 120, 0};
 
-static constexpr int kMenuItemCount = 12;
+static constexpr int kMenuItemCount = 14;
 
 void OverlayMenu::init_gl() {
     if (m_prog != 0) return;
@@ -236,7 +236,14 @@ void OverlayMenu::toggle() {
         m_confirm_reset = false;
         m_status_msg.clear();
         refresh_backups();
+        refresh_mods();
     }
+}
+
+void OverlayMenu::refresh_mods() {
+    ModManager::instance().scan_and_load("mods");
+    m_mods = ModManager::instance().list_mods();
+    if (m_mod_idx >= static_cast<int>(m_mods.size())) m_mod_idx = 0;
 }
 
 void OverlayMenu::close() {
@@ -436,30 +443,59 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
             }
             break;
         }
-        case 6: { // Create Backup
+        case 6: { // Select / Toggle Mod (rePatch)
+            if (dir != 0 && !m_mods.empty()) {
+                int n = static_cast<int>(m_mods.size());
+                m_mod_idx = (m_mod_idx + dir + n) % n;
+            } else if (confirm) {
+                if (m_mods.empty()) {
+                    refresh_mods();
+                    m_status_msg = m_mods.empty() ? "Placez vos mods dans le dossier mods/." : "Liste des mods actualisee.";
+                } else {
+                    bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_idx].name);
+                    m_mods[m_mod_idx].enabled = now_on;
+                    m_status_msg = m_mods[m_mod_idx].name + (now_on ? " ACTIVE (changez de zone pour charger)." : " DESACTIVE.");
+                }
+            }
+            break;
+        }
+        case 7: { // Toggle selected mod or rescan mods/
+            if (dir != 0 || confirm) {
+                if (m_mods.empty()) {
+                    refresh_mods();
+                    m_status_msg = m_mods.empty() ? "Aucun mod trouve dans mods/." : "Liste des mods actualisee !";
+                } else {
+                    bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_idx].name);
+                    m_mods[m_mod_idx].enabled = now_on;
+                    m_status_msg = m_mods[m_mod_idx].name + (now_on ? " ACTIVE (changez de zone pour charger)." : " DESACTIVE.");
+                }
+            }
+            break;
+        }
+        case 8: { // Create Backup
             if (confirm) create_backup();
             break;
         }
-        case 7: { // Select Backup
+        case 9: { // Select Backup
             if (dir != 0 && !m_backups.empty()) {
                 int n = static_cast<int>(m_backups.size());
                 m_backup_idx = (m_backup_idx + dir + n) % n;
             }
             break;
         }
-        case 8: { // Restore Backup
+        case 10: { // Restore Backup
             if (confirm) restore_selected_backup();
             break;
         }
-        case 9: { // Delete Backup
+        case 11: { // Delete Backup
             if (confirm) delete_selected_backup();
             break;
         }
-        case 10: { // Reset Save
+        case 12: { // Reset Save
             if (confirm) reset_savedata();
             break;
         }
-        case 11: { // Close Menu
+        case 13: { // Close Menu
             if (confirm) close();
             break;
         }
@@ -561,8 +597,8 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         return;
     }
 
-    float panel_w = std::min(static_cast<float>(win_w) * 0.88f, 640.0f * ui_scale);
-    float panel_h = std::min(static_cast<float>(win_h) * 0.92f, 468.0f * ui_scale);
+    float panel_w = std::min(static_cast<float>(win_w) * 0.90f, 680.0f * ui_scale);
+    float panel_h = std::min(static_cast<float>(win_h) * 0.94f, 476.0f * ui_scale);
     float px = (win_w - panel_w) * 0.5f;
     float py = (win_h - panel_h) * 0.5f;
 
@@ -570,12 +606,12 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     draw_rect(0, 0, static_cast<float>(win_w), static_cast<float>(win_h), 0.0f, 0.0f, 0.05f, 0.58f);
     draw_rect(px - 3, py - 3, panel_w + 6, panel_h + 6, 0.20f, 0.65f, 1.0f, 0.92f);
     draw_rect(px, py, panel_w, panel_h, 0.06f, 0.08f, 0.14f, 0.94f);
-    draw_rect(px, py, panel_w, 42.0f * ui_scale, 0.09f, 0.16f, 0.30f, 0.96f);
+    draw_rect(px, py, panel_w, 38.0f * ui_scale, 0.09f, 0.16f, 0.30f, 0.96f);
 
     // Header
     std::ostringstream hdr;
     hdr << "SENRAN KAGURA EV  -  MENU SYSTEME   [" << current_fps << " FPS]";
-    draw_text(px + 16 * ui_scale, py + 13 * ui_scale, font_sz, hdr.str(), 1.0f, 0.88f, 0.25f, 1.0f);
+    draw_text(px + 16 * ui_scale, py + 11 * ui_scale, font_sz, hdr.str(), 1.0f, 0.88f, 0.25f, 1.0f);
 
     // Format option values
     char scale_buf[64];
@@ -592,6 +628,16 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
                               : ("< " + std::to_string(m_settings.fps_limit) + " FPS >");
     std::string vs_str = m_settings.vsync ? "< Active >" : "< Desactive >";
     std::string perf_str = m_settings.show_fps ? "< Active >" : "< Desactive >";
+    std::string mod_name_str = "(aucun mod dans mods/)";
+    std::string mod_state_str = "[Actualiser mods/]";
+    if (!m_mods.empty() && m_mod_idx >= 0 && m_mod_idx < static_cast<int>(m_mods.size())) {
+        std::string mn = m_mods[m_mod_idx].name;
+        if (mn.size() > 24) mn = mn.substr(0, 21) + "...";
+        mod_name_str = "< " + mn + " >";
+        mod_state_str = m_mods[m_mod_idx].enabled
+                            ? ("< ACTIVE (" + std::to_string(m_mods[m_mod_idx].file_count) + " fich.) >")
+                            : ("< DESACTIVE (" + std::to_string(m_mods[m_mod_idx].file_count) + " fich.) >");
+    }
     std::string bk_str = m_backups.empty() ? "(aucun backup)" : ("< " + m_backups[m_backup_idx] + " >");
 
     const std::pair<std::string, std::string> items[kMenuItemCount] = {
@@ -601,6 +647,8 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         {"Framerate cible",         fps_str},
         {"VSync",                   vs_str},
         {"Performances (FPS)",      perf_str},
+        {"[Mods] Mod (rePatch)",    mod_name_str},
+        {"[Mods] Etat du mod",      mod_state_str},
         {"[Save] Creer un backup",  m_active_save_info},
         {"[Save] Backup choisi",    bk_str},
         {"[Save] Restaurer backup", m_backups.empty() ? "-" : "[Confirmer]"},
@@ -609,16 +657,16 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         {"Fermer le menu",          "[Retour / F1]"},
     };
 
-    float row_h = 26.0f * ui_scale;
-    float start_y = py + 52.0f * ui_scale;
+    float row_h = 24.0f * ui_scale;
+    float start_y = py + 46.0f * ui_scale;
     for (int i = 0; i < kMenuItemCount; ++i) {
         float ry = start_y + i * row_h;
         bool sel = (i == m_selected);
         if (sel) {
-            draw_rect(px + 10 * ui_scale, ry - 3 * ui_scale, panel_w - 20 * ui_scale, row_h - 2 * ui_scale,
+            draw_rect(px + 10 * ui_scale, ry - 2 * ui_scale, panel_w - 20 * ui_scale, row_h - 2 * ui_scale,
                       0.18f, 0.45f, 0.85f, 0.85f);
-        } else if (i == 6) {
-            draw_rect(px + 14 * ui_scale, ry - 4 * ui_scale, panel_w - 28 * ui_scale, 1.5f, 0.3f, 0.5f, 0.8f, 0.4f);
+        } else if (i == 6 || i == 8) {
+            draw_rect(px + 14 * ui_scale, ry - 3 * ui_scale, panel_w - 28 * ui_scale, 1.5f, 0.3f, 0.5f, 0.8f, 0.4f);
         }
         float cr = sel ? 1.0f : 0.86f;
         float cg = sel ? 0.96f : 0.90f;

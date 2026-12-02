@@ -1,5 +1,6 @@
-# Proprietary game data & user saves (NEVER commit or distribute)
+# Proprietary game data, user mods & user saves (NEVER commit or distribute)
 game_data/
+mods/
 savedata/
 savedata_backups/
 input.elf

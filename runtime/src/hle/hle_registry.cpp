@@ -1,4 +1,5 @@
 #include "hle/hle_registry.h"
+#include "hle/mod_manager.h"
 #include "gpu/gpu_renderer.h"
 #include "stub_map.h"
 #include "recomp.h"
@@ -180,6 +181,11 @@ inline std::string resolve_vfs_path(const std::string& vita_path) {
     } else if (path.rfind("savedata0:", 0) == 0) {
         std::filesystem::create_directories("savedata");
         return "savedata/" + path.substr(10);
+    }
+    // Check enabled rePatch / mods/ overrides first (transparent Vita rePatch VFS layer)
+    std::string mod_path = ModManager::instance().resolve_override(path);
+    if (!mod_path.empty()) {
+        return mod_path;
     }
     // Map to game_data/decrypted/
     return "game_data/decrypted/" + path;
