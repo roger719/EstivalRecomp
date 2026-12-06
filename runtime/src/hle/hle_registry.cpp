@@ -43,6 +43,22 @@ struct EventFlagState {
     std::condition_variable cv;
 };
 
+struct VirtualClock {
+    std::chrono::steady_clock::time_point start_time;
+
+    VirtualClock() {
+        start_time = std::chrono::steady_clock::now();
+    }
+
+    uint64_t get() const {
+        auto now = std::chrono::steady_clock::now();
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - start_time).count()
+        );
+    }
+};
+static VirtualClock g_vclock;
+
 static std::unordered_map<uint32_t, std::shared_ptr<EventFlagState>> g_event_flags;
 static std::mutex g_event_flags_mtx;
 static std::mutex g_hle_alloc_mtx;
@@ -62,31 +78,52 @@ struct SceMspaceArena {
     uint32_t base;
     size_t capacity;
     uint32_t cursor;
-    std::map<uint32_t, size_t> free_blocks;
+
+    std::map<uint32_t, size_t> free_by_addr;
+    std::map<size_t, std::set<uint32_t>> free_by_size;
     std::unordered_map<uint32_t, size_t> allocs;
+
+    void add_free_block(uint32_t addr, size_t size) {
+        free_by_addr[addr] = size;
+        free_by_size[size].insert(addr);
+    }
+
+    void remove_free_block(uint32_t addr, size_t size) {
+        free_by_addr.erase(addr);
+        auto it = free_by_size.find(size);
+        if (it != free_by_size.end()) {
+            it->second.erase(addr);
+            if (it->second.empty()) free_by_size.erase(it);
+        }
+    }
 
     uint32_t alloc(size_t size, size_t align) {
         if (align < 16) align = 16;
         size_t aligned_size = (size + 15) & ~15ULL;
         if (aligned_size == 0) aligned_size = 16;
 
-        for (auto it = free_blocks.begin(); it != free_blocks.end(); ++it) {
-            uint32_t b_start = it->first;
-            size_t b_size = it->second;
-            uint32_t b_end = b_start + static_cast<uint32_t>(b_size);
-            uint32_t a_start = (b_start + static_cast<uint32_t>(align) - 1) & ~(static_cast<uint32_t>(align) - 1);
-            if (a_start >= b_start && a_start + aligned_size <= b_end) {
-                free_blocks.erase(it);
-                if (a_start > b_start) {
-                    free_blocks[b_start] = a_start - b_start;
+        auto it = free_by_size.lower_bound(aligned_size);
+        while (it != free_by_size.end()) {
+            auto& addrs = it->second;
+            for (uint32_t b_start : addrs) {
+                size_t b_size = it->first;
+                uint32_t b_end = b_start + static_cast<uint32_t>(b_size);
+                uint32_t a_start = (b_start + static_cast<uint32_t>(align) - 1) & ~(static_cast<uint32_t>(align) - 1);
+
+                if (a_start >= b_start && a_start + aligned_size <= b_end) {
+                    remove_free_block(b_start, b_size);
+                    if (a_start > b_start) {
+                        add_free_block(b_start, a_start - b_start);
+                    }
+                    uint32_t a_end = a_start + static_cast<uint32_t>(aligned_size);
+                    if (a_end < b_end) {
+                        add_free_block(a_end, b_end - a_end);
+                    }
+                    allocs[a_start] = aligned_size;
+                    return a_start;
                 }
-                uint32_t a_end = a_start + static_cast<uint32_t>(aligned_size);
-                if (a_end < b_end) {
-                    free_blocks[a_end] = b_end - a_end;
-                }
-                allocs[a_start] = aligned_size;
-                return a_start;
             }
+            ++it;
         }
 
         uint32_t cur = (cursor + static_cast<uint32_t>(align) - 1) & ~(static_cast<uint32_t>(align) - 1);
@@ -103,21 +140,40 @@ struct SceMspaceArena {
         if (it == allocs.end()) return;
         size_t sz = it->second;
         allocs.erase(it);
-        auto ins = free_blocks.emplace(ptr, sz).first;
-        // Coalesce with next
-        auto next = std::next(ins);
-        if (next != free_blocks.end() && ins->first + ins->second == next->first) {
-            ins->second += next->second;
-            free_blocks.erase(next);
-        }
-        // Coalesce with prev
-        if (ins != free_blocks.begin()) {
-            auto prev = std::prev(ins);
-            if (prev->first + prev->second == ins->first) {
-                prev->second += ins->second;
-                free_blocks.erase(ins);
+
+        uint32_t f_start = ptr;
+        size_t f_size = sz;
+
+        auto next = free_by_addr.upper_bound(f_start);
+        if (next != free_by_addr.end() && f_start + f_size == next->first) {
+            f_size += next->second;
+            uint32_t n_start = next->first;
+            size_t n_size = next->second;
+            next = free_by_addr.erase(next);
+            auto sit = free_by_size.find(n_size);
+            if (sit != free_by_size.end()) {
+                sit->second.erase(n_start);
+                if (sit->second.empty()) free_by_size.erase(sit);
             }
         }
+
+        if (next != free_by_addr.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == f_start) {
+                f_start = prev->first;
+                f_size += prev->second;
+                uint32_t p_start = prev->first;
+                size_t p_size = prev->second;
+                free_by_addr.erase(prev);
+                auto sit = free_by_size.find(p_size);
+                if (sit != free_by_size.end()) {
+                    sit->second.erase(p_start);
+                    if (sit->second.empty()) free_by_size.erase(sit);
+                }
+            }
+        }
+
+        add_free_block(f_start, f_size);
     }
 };
 
@@ -365,23 +421,104 @@ HLERegistry::HLERegistry() {
         std::filesystem::remove_all("savedata/slot_" + std::to_string(slot_id), ec);
         ctx->r[0] = 0;
     });
-    register_handler(0x93F0D89F, "SceAppUtil", "sceAppUtilSaveDataSlotGetParam", [](CPUContext* ctx, PALMemory& mem) {
-        uint32_t slot_id = ctx->r[0];
-        uint32_t param_ptr = ctx->r[1];
+    auto savedata_slot_file = [](uint32_t slot_id) -> std::filesystem::path {
+        std::filesystem::path pfile = "savedata/slot_" + std::to_string(slot_id) + "/param.bin";
+        if (std::filesystem::exists(pfile)) return pfile;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "savedata/savedata%03u.dat", slot_id);
+        if (std::filesystem::exists(buf)) return buf;
+        std::snprintf(buf, sizeof(buf), "savedata/sysdata%03u.dat", slot_id);
+        if (std::filesystem::exists(buf)) return buf;
+        return {};
+    };
+    auto savedata_slot_exists = [savedata_slot_file](uint32_t slot_id) -> bool {
+        return !savedata_slot_file(slot_id).empty();
+    };
+    auto savedata_slot_mtime = [savedata_slot_file](uint32_t slot_id) -> std::time_t {
+        std::error_code ec;
+        std::time_t best = 0;
+        auto check_p = [&](const std::filesystem::path& p) {
+            if (p.empty() || !std::filesystem::exists(p, ec)) return;
+            auto ftime = std::filesystem::last_write_time(p, ec);
+            if (!ec) {
+                auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+                std::time_t t = std::chrono::system_clock::to_time_t(sctp);
+                if (t > best) best = t;
+            }
+        };
+        check_p("savedata/slot_" + std::to_string(slot_id) + "/param.bin");
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "savedata/savedata%03u.dat", slot_id);
+        check_p(buf);
+        std::snprintf(buf, sizeof(buf), "savedata/sysdata%03u.dat", slot_id);
+        check_p(buf);
+        return best;
+    };
+    auto savedata_slot_load_param = [savedata_slot_file, savedata_slot_mtime](uint32_t slot_id, std::vector<uint8_t>& out_buf) -> bool {
+        if (savedata_slot_file(slot_id).empty()) return false;
+        out_buf.assign(0x34C, 0);
         std::string pfile = "savedata/slot_" + std::to_string(slot_id) + "/param.bin";
         std::ifstream f(pfile, std::ios::binary);
         if (f) {
-            std::vector<uint8_t> buf(0x34C, 0);
-            f.read(reinterpret_cast<char*>(buf.data()), buf.size());
+            f.read(reinterpret_cast<char*>(out_buf.data()), out_buf.size());
+        }
+        // Status = 0 (SCE_APPUTIL_SAVEDATA_SLOT_STATUS_AVAILABLE)
+        uint32_t status = 0;
+        std::memcpy(out_buf.data() + 0x000, &status, 4);
+        // Ensure valid sizeKB (+0x308) if 0
+        uint32_t size_kb = 0;
+        std::memcpy(&size_kb, out_buf.data() + 0x308, 4);
+        if (size_kb == 0) {
+            std::error_code ec;
+            uint64_t total_b = 0;
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "savedata/savedata%03u.dat", slot_id);
+            if (std::filesystem::exists(buf, ec)) total_b += std::filesystem::file_size(buf, ec);
+            std::snprintf(buf, sizeof(buf), "savedata/sysdata%03u.dat", slot_id);
+            if (std::filesystem::exists(buf, ec)) total_b += std::filesystem::file_size(buf, ec);
+            size_kb = std::max<uint32_t>(32u, static_cast<uint32_t>((total_b + 1023) / 1024));
+            std::memcpy(out_buf.data() + 0x308, &size_kb, 4);
+        }
+        // Ensure valid modifiedTime (+0x30C: SceDateTime = 16 bytes) if year == 0
+        uint16_t year = 0;
+        std::memcpy(&year, out_buf.data() + 0x30C, 2);
+        if (year == 0) {
+            std::time_t mt = savedata_slot_mtime(slot_id);
+            if (mt == 0) mt = std::time(nullptr);
+            std::tm ltm{};
+            localtime_r(&mt, &ltm);
+            uint16_t dt[6] = {
+                static_cast<uint16_t>(ltm.tm_year + 1900),
+                static_cast<uint16_t>(ltm.tm_mon + 1),
+                static_cast<uint16_t>(ltm.tm_mday),
+                static_cast<uint16_t>(ltm.tm_hour),
+                static_cast<uint16_t>(ltm.tm_min),
+                static_cast<uint16_t>(ltm.tm_sec)
+            };
+            uint32_t usec = 0;
+            std::memcpy(out_buf.data() + 0x30C, dt, 12);
+            std::memcpy(out_buf.data() + 0x318, &usec, 4);
+        }
+        return true;
+    };
+
+    register_handler(0x93F0D89F, "SceAppUtil", "sceAppUtilSaveDataSlotGetParam", [savedata_slot_load_param](CPUContext* ctx, PALMemory& mem) {
+        uint32_t slot_id = ctx->r[0];
+        uint32_t param_ptr = ctx->r[1];
+        std::vector<uint8_t> buf;
+        if (savedata_slot_load_param(slot_id, buf)) {
             if (param_ptr >= 0x10000 && !mem.is_invalid_range(param_ptr, buf.size())) {
                 mem.write_bytes(param_ptr, buf.data(), buf.size());
             }
+            std::cout << "[SceAppUtil] SlotGetParam slot=" << slot_id << " -> FOUND\n";
             ctx->r[0] = 0;
         } else {
             if (param_ptr >= 0x10000 && !mem.is_invalid_range(param_ptr, 0x34C)) {
                 std::vector<uint8_t> z(0x34C, 0);
                 mem.write_bytes(param_ptr, z.data(), z.size());
             }
+            std::cout << "[SceAppUtil] SlotGetParam slot=" << slot_id << " -> NOT_FOUND\n";
             ctx->r[0] = 0x80100641; // SCE_APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND
         }
     });
@@ -398,7 +535,80 @@ HLERegistry::HLERegistry() {
         if (f) f.write(reinterpret_cast<const char*>(buf.data()), buf.size());
         ctx->r[0] = 0;
     });
-    register_handler(0xE6057A85, "SceAppUtil", "sceAppUtilSaveDataSlotSearch", [](CPUContext* ctx, PALMemory&) { ctx->r[0] = 0; });
+    register_handler(0xE6057A85, "SceAppUtil", "sceAppUtilSaveDataSlotSearch", [savedata_slot_exists, savedata_slot_load_param, savedata_slot_mtime](CPUContext* ctx, PALMemory& mem) {
+        // Vita ABI: sceAppUtilSaveDataSlotSearch(workBuf=r0, cond=r1, result=r2, mountPoint=r3)
+        uint32_t work_ptr = ctx->r[0];
+        uint32_t cond_ptr = ctx->r[1];
+        uint32_t res_ptr  = ctx->r[2];
+        if (work_ptr < 0x10000 || cond_ptr < 0x10000 || res_ptr < 0x10000 ||
+            mem.is_invalid_range(work_ptr, 0x08) || mem.is_invalid_range(cond_ptr, 0x14) || mem.is_invalid_range(res_ptr, 0x08)) {
+            ctx->r[0] = 0;
+            return;
+        }
+        uint32_t work_buf_va = mem.read32(work_ptr + 0x00);
+        uint32_t work_buf_sz = mem.read32(work_ptr + 0x04);
+        uint32_t max_entries = work_buf_sz / 16u;
+
+        uint32_t type  = mem.read32(cond_ptr + 0x00); // 0=ALL, 1=EXIST, 2=EMPTY
+        uint32_t from  = mem.read32(cond_ptr + 0x04);
+        uint32_t range = mem.read32(cond_ptr + 0x08);
+        uint32_t key   = mem.read32(cond_ptr + 0x0C); // 0=SLOT_ID, 1=USER_PARAM, 2=SIZE, 3=MODIFIED_TIME
+        uint32_t order = mem.read32(cond_ptr + 0x10); // 0=ASC, 1=DESC
+        if (range > 256) range = 256;
+
+        struct SlotHit {
+            uint32_t id;
+            uint32_t status; // 0=AVAILABLE, 2=EMPTY
+            int32_t user_param;
+            uint32_t size_kb;
+            std::time_t mtime;
+        };
+        std::vector<SlotHit> hits;
+        for (uint32_t i = 0; i < range; ++i) {
+            uint32_t sid = from + i;
+            bool exists = savedata_slot_exists(sid);
+            bool match = (type == 0) || (type == 1 && exists) || (type == 2 && !exists);
+            if (!match) continue;
+            SlotHit h{sid, exists ? 0u : 2u, 0, 0, 0};
+            if (exists) {
+                std::vector<uint8_t> pbuf;
+                if (savedata_slot_load_param(sid, pbuf)) {
+                    std::memcpy(&h.user_param, pbuf.data() + 0x304, 4);
+                    std::memcpy(&h.size_kb, pbuf.data() + 0x308, 4);
+                }
+                h.mtime = savedata_slot_mtime(sid);
+            }
+            hits.push_back(h);
+        }
+        std::sort(hits.begin(), hits.end(), [key, order](const SlotHit& a, const SlotHit& b) {
+            bool less = false;
+            switch (key) {
+                case 1: less = (a.user_param < b.user_param); break;
+                case 2: less = (a.size_kb < b.size_kb); break;
+                case 3: less = (a.mtime < b.mtime); break;
+                default: less = (a.id < b.id); break;
+            }
+            return order == 1 ? !less : less;
+        });
+
+        if (max_entries > 0 && hits.size() > max_entries) {
+            hits.resize(max_entries);
+        }
+        mem.write32(res_ptr + 0x00, static_cast<uint32_t>(hits.size()));
+        mem.write32(res_ptr + 0x04, work_buf_va);
+        std::cout << "[SceAppUtil] SlotSearch type=" << type << " from=" << from << " range=" << range
+                  << " -> hits=" << hits.size() << "\n";
+        if (work_buf_va >= 0x10000 && !hits.empty() && !mem.is_invalid_range(work_buf_va, hits.size() * 16)) {
+            for (size_t i = 0; i < hits.size(); ++i) {
+                uint32_t entry = work_buf_va + static_cast<uint32_t>(i * 16);
+                mem.write32(entry + 0x00, hits[i].id);
+                mem.write32(entry + 0x04, hits[i].status);
+                mem.write32(entry + 0x08, static_cast<uint32_t>(hits[i].user_param));
+                mem.write32(entry + 0x0C, 0);
+            }
+        }
+        ctx->r[0] = 0;
+    });
     register_handler(0x607647BA, "SceAppUtil", "sceAppUtilSaveDataDataSave", [](CPUContext* ctx, PALMemory& mem) {
         uint32_t slot_ptr = ctx->r[0];
         uint32_t files_ptr = ctx->r[1];
@@ -1315,12 +1525,49 @@ static uint32_t g_display_queue_cb_size = 0;
         ctx->r[0] = 0;
     });
     static int g_savedata_dialog_mode = 1;
+    static int g_savedata_dialog_disp_type = 1;
+    static uint32_t g_savedata_dialog_slot_id = 0;
+    static uint32_t g_savedata_dialog_userdata = 0;
     static int g_savedata_dialog_substatus = 0;
-    register_handler(0xBF5248FA, "SceCommonDialog", "sceSaveDataDialogInit", [](CPUContext* ctx, PALMemory& mem) {
-        if (ctx->r[0] >= 0x10000 && !mem.is_invalid_range(ctx->r[0], 0x58)) {
-            g_savedata_dialog_mode = static_cast<int>(mem.read32(ctx->r[0] + 0x50));
+    auto parse_savedata_dialog_param = [savedata_slot_exists, savedata_slot_mtime](uint32_t param_va, PALMemory& mem) {
+        if (param_va < 0x10000 || mem.is_invalid_range(param_va, 0x80)) return;
+        g_savedata_dialog_mode = static_cast<int>(mem.read32(param_va + 0x50));
+        g_savedata_dialog_disp_type = static_cast<int>(mem.read32(param_va + 0x54));
+        uint32_t fixed_ptr = mem.read32(param_va + 0x60);
+        uint32_t list_ptr  = mem.read32(param_va + 0x64);
+        g_savedata_dialog_userdata = mem.read32(param_va + 0x78);
+
+        if (fixed_ptr >= 0x10000 && !mem.is_invalid_range(fixed_ptr, 0x10)) {
+            g_savedata_dialog_slot_id = mem.read32(fixed_ptr + 0x00);
+        } else if (list_ptr >= 0x10000 && !mem.is_invalid_range(list_ptr, 0x18)) {
+            uint32_t slot_list_va = mem.read32(list_ptr + 0x00);
+            uint32_t slot_count   = mem.read32(list_ptr + 0x04);
+            uint32_t focus_id     = mem.read32(list_ptr + 0x0C);
+            if (slot_count > 64) slot_count = 64;
+            uint32_t chosen = focus_id;
+            if (slot_list_va >= 0x10000 && slot_count > 0 && !mem.is_invalid_range(slot_list_va, slot_count * 16)) {
+                chosen = mem.read32(slot_list_va + 0x00);
+                // For LOAD (dispType==2) or LIST, pick the most recently modified existing slot
+                std::time_t best_mtime = -1;
+                for (uint32_t i = 0; i < slot_count; ++i) {
+                    uint32_t sid = mem.read32(slot_list_va + i * 16 + 0x00);
+                    if (savedata_slot_exists(sid)) {
+                        std::time_t mt = savedata_slot_mtime(sid);
+                        if (mt > best_mtime) {
+                            best_mtime = mt;
+                            chosen = sid;
+                        }
+                    }
+                }
+            }
+            g_savedata_dialog_slot_id = chosen;
         }
-        std::cout << "[SaveDlg] Init mode=" << g_savedata_dialog_mode << "\n";
+    };
+    register_handler(0xBF5248FA, "SceCommonDialog", "sceSaveDataDialogInit", [parse_savedata_dialog_param](CPUContext* ctx, PALMemory& mem) {
+        parse_savedata_dialog_param(ctx->r[0], mem);
+        std::cout << "[SaveDlg] Init mode=" << g_savedata_dialog_mode
+                  << " disp=" << g_savedata_dialog_disp_type
+                  << " slot=" << g_savedata_dialog_slot_id << "\n";
         g_savedata_dialog_status = 1;    // SCE_COMMON_DIALOG_STATUS_RUNNING
         g_savedata_dialog_substatus = 2; // SCE_COMMON_DIALOG_STATUS_FINISHED (sub-step ready)
         ctx->r[0] = 0;
@@ -1333,14 +1580,30 @@ static uint32_t g_display_queue_cb_size = 0;
         }
         ctx->r[0] = g_savedata_dialog_status;
     });
-    register_handler(0xB2FF576E, "SceCommonDialog", "sceSaveDataDialogGetResult", [](CPUContext* ctx, PALMemory& mem) {
+    register_handler(0xB2FF576E, "SceCommonDialog", "sceSaveDataDialogGetResult", [savedata_slot_exists, savedata_slot_load_param](CPUContext* ctx, PALMemory& mem) {
         uint32_t res = ctx->r[0];
-        std::cout << "[SaveDlg] GetResult ptr=0x" << std::hex << res << std::dec << " mode=" << g_savedata_dialog_mode << "\n";
+        bool exists = savedata_slot_exists(g_savedata_dialog_slot_id);
+        std::cout << "[SaveDlg] GetResult ptr=0x" << std::hex << res << std::dec
+                  << " mode=" << g_savedata_dialog_mode
+                  << " slot=" << g_savedata_dialog_slot_id
+                  << " exists=" << (exists ? 1 : 0) << "\n";
         if (res >= 0x10000 && !mem.is_invalid_range(res, 0x18)) {
             mem.write32(res + 0x00, static_cast<uint32_t>(g_savedata_dialog_mode));
             mem.write32(res + 0x04, 0); // SCE_COMMON_DIALOG_RESULT_OK
             mem.write32(res + 0x08, 1); // SCE_SAVEDATA_DIALOG_BUTTON_ID_OK / YES
-            mem.write32(res + 0x0C, 0); // slotId = 0
+            mem.write32(res + 0x0C, g_savedata_dialog_slot_id);
+            uint32_t slot_info_va = mem.read32(res + 0x10);
+            if (slot_info_va >= 0x10000 && !mem.is_invalid_range(slot_info_va, 8)) {
+                mem.write32(slot_info_va + 0x00, exists ? 1u : 0u); // isExist
+                uint32_t slot_param_va = mem.read32(slot_info_va + 0x04);
+                if (exists && slot_param_va >= 0x10000 && !mem.is_invalid_range(slot_param_va, 0x34C)) {
+                    std::vector<uint8_t> pbuf;
+                    if (savedata_slot_load_param(g_savedata_dialog_slot_id, pbuf)) {
+                        mem.write_bytes(slot_param_va, pbuf.data(), pbuf.size());
+                    }
+                }
+            }
+            mem.write32(res + 0x14, g_savedata_dialog_userdata);
         }
         ctx->r[0] = 0;
     });
@@ -1423,11 +1686,11 @@ static uint32_t g_display_queue_cb_size = 0;
         g_savedata_dialog_status = 2;
         ctx->r[0] = 0;
     });
-    register_handler(0x19192C8B, "SceCommonDialog", "sceSaveDataDialogContinue", [](CPUContext* ctx, PALMemory& mem) {
-        if (ctx->r[0] >= 0x10000 && !mem.is_invalid_range(ctx->r[0], 0x58)) {
-            g_savedata_dialog_mode = static_cast<int>(mem.read32(ctx->r[0] + 0x50));
-        }
-        std::cout << "[SaveDlg] Continue mode=" << g_savedata_dialog_mode << "\n";
+    register_handler(0x19192C8B, "SceCommonDialog", "sceSaveDataDialogContinue", [parse_savedata_dialog_param](CPUContext* ctx, PALMemory& mem) {
+        parse_savedata_dialog_param(ctx->r[0], mem);
+        std::cout << "[SaveDlg] Continue mode=" << g_savedata_dialog_mode
+                  << " disp=" << g_savedata_dialog_disp_type
+                  << " slot=" << g_savedata_dialog_slot_id << "\n";
         g_savedata_dialog_status = 1;    // RUNNING
         g_savedata_dialog_substatus = 2; // FINISHED (ready for next step)
         ctx->r[0] = 0;
@@ -1467,9 +1730,24 @@ static uint32_t g_display_queue_cb_size = 0;
         ctx->r[0] = 0;
     });
     register_handler(0x169A1D58, "SceTouch", "sceTouchRead", [](CPUContext* ctx, PALMemory& mem) {
-        ctx->r[0] = 0;
+        uint32_t data_ptr = ctx->r[1];
+        uint32_t nbufs = ctx->r[2];
+        if (data_ptr >= 0x10000) {
+            // SceTouchData is roughly 112 bytes. Just write 0 to reportNum (offset 8) for each buffer.
+            for (uint32_t i = 0; i < nbufs; ++i) {
+                mem.write16(data_ptr + i * 112 + 8, 0); // reportNum = 0
+            }
+        }
+        ctx->r[0] = nbufs; // Return number of buffers read
     });
     register_handler(0x10A2CA25, "SceTouch", "sceTouchGetPanelInfo", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t info_ptr = ctx->r[1];
+        if (info_ptr >= 0x10000) {
+            mem.write16(info_ptr + 0, 0); // minX
+            mem.write16(info_ptr + 2, 0); // minY
+            mem.write16(info_ptr + 4, 1919); // maxX
+            mem.write16(info_ptr + 6, 1087); // maxY
+        }
         ctx->r[0] = 0;
     });
 
@@ -1483,6 +1761,30 @@ static uint32_t g_display_queue_cb_size = 0;
         ctx->r[0] = 0;
     });
     register_handler(0xBDB32767, "SceMotion", "sceMotionGetState", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t state_ptr = ctx->r[0];
+        if (state_ptr >= 0x10000) {
+            std::memset(mem.get_base() + state_ptr, 0, 148);
+            uint64_t ts = g_vclock.get();
+            // timestamp (offset 0x00)
+            mem.write64(state_ptr + 0x00, ts);
+            // acceleration (offset 0x08): x=0, y=-1.0f (1G gravity), z=0
+            float g_y = -1.0f;
+            uint32_t g_y_u; std::memcpy(&g_y_u, &g_y, 4);
+            mem.write32(state_ptr + 0x0C, g_y_u);
+            // basicOrientation (offset 0x20): x=0, y=0, z=1.0f
+            float b_z = 1.0f;
+            uint32_t b_z_u; std::memcpy(&b_z_u, &b_z, 4);
+            mem.write32(state_ptr + 0x28, b_z_u);
+            // deviceOrientation (offset 0x2C): unit quaternion {x=0, y=0, z=0, w=1.0f}
+            mem.write32(state_ptr + 0x38, b_z_u);
+            // rotationMatrix (offset 0x3C): 4x4 Identity Matrix
+            mem.write32(state_ptr + 0x3C, b_z_u); // m00 = 1.0
+            mem.write32(state_ptr + 0x50, b_z_u); // m11 = 1.0
+            mem.write32(state_ptr + 0x64, b_z_u); // m22 = 1.0
+            mem.write32(state_ptr + 0x78, b_z_u); // m33 = 1.0
+            // hostTimestamp (offset 0x8C)
+            mem.write64(state_ptr + 0x8C, ts);
+        }
         ctx->r[0] = 0;
     });
 
@@ -2247,14 +2549,17 @@ static uint32_t g_display_queue_cb_size = 0;
             }
             uint32_t data_va = w2 & 0xFFFFFFFCu;
             uint32_t pal_va = (w3 & 0x03FFFFFFu) << 6;
-            static std::unordered_map<uint32_t, bool> s_tex_raw_logged;
-            if (!s_tex_raw_logged[tex_va]) {
-                s_tex_raw_logged[tex_va] = true;
-                std::cout << "[TEX-RAW] va=0x" << std::hex << tex_va
-                          << " w0=0x" << w0 << " w1=0x" << w1 << " w2=0x" << w2 << " w3=0x" << w3
-                          << " -> type=0x" << tex_type << " fmt=0x" << tex_fmt
-                          << " " << std::dec << w << "x" << h
-                          << " data=0x" << std::hex << data_va << " pal=0x" << pal_va << std::dec << "\n";
+            static const bool s_debug_gpu = (std::getenv("SK_DEBUG_GPU") != nullptr && std::string(std::getenv("SK_DEBUG_GPU")) == "1");
+            if (s_debug_gpu) {
+                static std::unordered_map<uint32_t, bool> s_tex_raw_logged;
+                if (!s_tex_raw_logged[tex_va]) {
+                    s_tex_raw_logged[tex_va] = true;
+                    std::cout << "[TEX-RAW] va=0x" << std::hex << tex_va
+                              << " w0=0x" << w0 << " w1=0x" << w1 << " w2=0x" << w2 << " w3=0x" << w3
+                              << " -> type=0x" << tex_type << " fmt=0x" << tex_fmt
+                              << " " << std::dec << w << "x" << h
+                              << " data=0x" << std::hex << data_va << " pal=0x" << pal_va << std::dec << "\n";
+                }
             }
             GPURenderer::instance().register_texture(tex_va, data_va, w, h, 0, tex_fmt, tex_type, false);
             if (pal_va >= 0x10000) {
@@ -2500,8 +2805,7 @@ static uint32_t g_display_queue_cb_size = 0;
         uint32_t count = ctx->r[2];
         if (count == 0) count = 1;
         if (pad_ptr != 0) {
-            auto now = std::chrono::steady_clock::now().time_since_epoch();
-            uint64_t ts = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            uint64_t ts = g_vclock.get();
             for (uint32_t i = 0; i < count; ++i) {
                 uint32_t entry = pad_ptr + i * 32;
                 mem.write32(entry + 0, static_cast<uint32_t>(ts & 0xFFFFFFFF));
@@ -3326,20 +3630,17 @@ static uint32_t g_display_queue_cb_size = 0;
         do_wait_event_flag(ctx, mem, true);
     });
 
-    static const auto s_process_start = std::chrono::steady_clock::now();
+
 
     register_handler(0xE9F973B1, "SceLibKernel", "sceKernelGetProcessTimeLow", [](CPUContext* ctx, PALMemory& mem) {
-        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - s_process_start).count();
-        ctx->r[0] = static_cast<uint32_t>(static_cast<uint64_t>(us) & 0xFFFFFFFF);
+        uint64_t us = g_vclock.get();
+        ctx->r[0] = static_cast<uint32_t>(us & 0xFFFFFFFF);
     });
 
     register_handler(0xB110C123, "SceLibKernel", "sceKernelGetProcessTimeWide", [](CPUContext* ctx, PALMemory& mem) {
-        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - s_process_start).count();
-        uint64_t u = static_cast<uint64_t>(us);
-        ctx->r[0] = static_cast<uint32_t>(u & 0xFFFFFFFF);
-        ctx->r[1] = static_cast<uint32_t>(u >> 32);
+        uint64_t us = g_vclock.get();
+        ctx->r[0] = static_cast<uint32_t>(us & 0xFFFFFFFF);
+        ctx->r[1] = static_cast<uint32_t>(us >> 32);
     });
 
     // SceLibm math handlers (PS Vita AAPCS-VFP hard-float ABI)
@@ -3799,8 +4100,7 @@ static uint32_t g_display_queue_cb_size = 0;
     register_handler(0x4C4672BF, "SceLibKernel", "sceKernelGetProcessTime", [](CPUContext* ctx, PALMemory& mem) {
         // int sceKernelGetProcessTime(SceKernelSysClock *pSysClock)
         uint32_t clock_ptr = ctx->r[0];
-        uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - s_process_start).count());
+        uint64_t us = g_vclock.get();
         if (clock_ptr >= 0x10000) mem.write64(clock_ptr, us);
         ctx->r[0] = 0;
     });
@@ -4417,6 +4717,7 @@ void HLERegistry::dispatch(CPUContext* ctx, PALMemory& mem, uint32_t nid, uint32
     thread_local int consecutive_count = 0;
 
     if (nid != 0xEC94DFF7 && nid != 0xEE0DBED9 && nid != 0x9C0180E1 && nid != 0x4B675D05 &&
+        nid != 0xE9F973B1 && nid != 0xB110C123 && nid != 0x23F79274 && nid != 0xCDDD25FE &&
         nid == last_nid && ctx->r[14] == last_lr && ctx->r[0] == last_r0 && ctx->r[1] == last_r1) {
         consecutive_count++;
         if (consecutive_count > 500) {

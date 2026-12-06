@@ -116,6 +116,7 @@ struct GxmTextureState {
     GLuint gl_tex_id = 0;
     bool uploaded = false;
     uint64_t content_hash = 0;
+    uint64_t last_hash_frame = ~0ULL;
 };
 
 struct GxmFboState {

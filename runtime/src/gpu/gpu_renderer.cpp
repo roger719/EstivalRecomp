@@ -84,7 +84,11 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
         return false;
     }
 
-    SDL_GL_SetSwapInterval((m_fps_limit.load() == 60 && m_vsync.load()) ? 1 : 0);
+    if (m_fps_limit.load() == 60 && m_vsync.load()) {
+        if (SDL_GL_SetSwapInterval(-1) != 0) SDL_GL_SetSwapInterval(1);
+    } else {
+        SDL_GL_SetSwapInterval(0);
+    }
     m_swap_interval_dirty.store(false);
     glViewport(0, 0, width, height);
     glEnable(GL_DEPTH_TEST);
@@ -1050,8 +1054,12 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
     uint32_t swizzle = (tex.format >> 12) & 0x7u;
 
     // Fast 32-point sampled content hash for uncompressed CPU-written textures (subtitles, dynamic fonts, video)
+    // Only re-hash at most once per frame per texture to avoid redundant RAM scans in combat!
     bool is_yuv_video = (base_fmt == 0x90000000u || base_fmt == 0x91000000u || base_fmt == 0x92000000u);
     bool is_uncompressed = (base_fmt != 0x85000000u && base_fmt != 0x86000000u && base_fmt != 0x87000000u);
+    if (tex.uploaded && tex.gl_tex_id != 0 && (!is_uncompressed || tex.last_hash_frame == m_frame_count)) {
+        return tex.gl_tex_id;
+    }
     uint64_t cur_hash = 0;
     if (is_uncompressed && w * h <= 1024u * 1024u) {
         size_t bpp = (base_fmt == 0x0C000000u) ? 4u : ((base_fmt == 0x00000000u || base_fmt == 0x95000000u || base_fmt == 0x90000000u || base_fmt == 0x91000000u) ? 1u : 2u);
@@ -1067,6 +1075,7 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
             }
             cur_hash = hh;
         }
+        tex.last_hash_frame = m_frame_count;
     }
 
     if (tex.uploaded && tex.gl_tex_id != 0) {
@@ -1515,20 +1524,21 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     bool has_normal = false;
     bool has_skin = false;
 
+    static const bool s_debug_gpu = (std::getenv("SK_DEBUG_GPU") != nullptr && std::string(std::getenv("SK_DEBUG_GPU")) == "1");
     static std::unordered_map<uint64_t, bool> s_dumped_pairs;
     static std::unordered_map<uint64_t, bool> s_reflected_pairs;
     static int s_real_tex_dumps = 0;
     uint64_t pair_key = (static_cast<uint64_t>(m_current_vprog) << 32) | m_current_fprog;
     bool is_real_tex = (m_current_ftextures[0] != 0 && m_textures.count(m_current_ftextures[0]) &&
                         m_textures[m_current_ftextures[0]].data_va != 0x60000000u);
-    bool should_dump = !s_dumped_pairs[pair_key] || (is_real_tex && s_real_tex_dumps < 5);
-    if (is_real_tex && s_real_tex_dumps < 5) s_real_tex_dumps++;
+    bool should_dump = s_debug_gpu && (!s_dumped_pairs[pair_key] || (is_real_tex && s_real_tex_dumps < 5));
+    if (should_dump && is_real_tex && s_real_tex_dumps < 5) s_real_tex_dumps++;
 
     auto vp_it = m_vprogs.find(m_current_vprog);
     auto fp_it = m_fprogs.find(m_current_fprog);
 
-    // Log [GXP-REFLECT] once per unique (vprog, fprog) pair on the 3D/Title scene (frame >= 195 or draws >= 50)
-    if ((m_frame_count >= 195 || m_draws_this_frame >= 50) && !s_reflected_pairs[pair_key]) {
+    // Log [GXP-REFLECT] only when SK_DEBUG_GPU=1 to avoid synchronous stdout stutters
+    if (s_debug_gpu && (m_frame_count >= 195 || m_draws_this_frame >= 50) && !s_reflected_pairs[pair_key]) {
         s_reflected_pairs[pair_key] = true;
         auto cat_str = [](uint8_t c) -> const char* {
             switch (c) {
@@ -1589,14 +1599,15 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     if (vp_it != m_vprogs.end() && !vp_it->second.attributes.empty() && !vp_it->second.streams.empty()) {
         const auto& vp = vp_it->second;
 
-        // Build reg_index -> GxpParamInfo* map for vertex attributes
-        std::unordered_map<uint32_t, const GxpParamInfo*> attr_sem_map;
+        // Build reg_index -> GxpParamInfo* lookup table on the stack (zero heap allocations per draw)
+        const GxpParamInfo* attr_sem_lut[64] = {};
+        bool use_reflection_attrs = false;
         for (const auto& p : vp.params) {
-            if (p.category == 0) {
-                attr_sem_map[p.res_index] = &p;
+            if (p.category == 0 && p.res_index < 64) {
+                attr_sem_lut[p.res_index] = &p;
+                use_reflection_attrs = true;
             }
         }
-        const bool use_reflection_attrs = !attr_sem_map.empty();
 
         if (!use_reflection_attrs) {
             for (size_t i = 1; i < vp.attributes.size(); ++i) {
@@ -1604,10 +1615,10 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
             }
         } else {
             for (const auto& a : vp.attributes) {
-                auto pit = attr_sem_map.find(a.reg_index);
-                if (pit != attr_sem_map.end()) {
-                    uint8_t sem = pit->second->semantic;
-                    if (sem == 14 && pit->second->semantic_idx == 0) has_uv = true;
+                const GxpParamInfo* pi = (a.reg_index < 64) ? attr_sem_lut[a.reg_index] : nullptr;
+                if (pi) {
+                    uint8_t sem = pi->semantic;
+                    if (sem == 14 && pi->semantic_idx == 0) has_uv = true;
                     else if (sem == 9) has_normal = true;
                     else if (sem == 4 || sem == 5) has_skin = true;
                 }
@@ -1674,11 +1685,11 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                         if (end_off < 0xF8000000ULL) {
                             uint8_t kind = 0;
                             if (use_reflection_attrs) {
-                                auto pit = attr_sem_map.find(attr.reg_index);
-                                if (pit != attr_sem_map.end()) {
-                                    uint8_t sem = pit->second->semantic;
+                                const GxpParamInfo* pi = (attr.reg_index < 64) ? attr_sem_lut[attr.reg_index] : nullptr;
+                                if (pi) {
+                                    uint8_t sem = pi->semantic;
                                     if (sem == 11) kind = 1;
-                                    else if (sem == 14 && pit->second->semantic_idx == 0) kind = 2;
+                                    else if (sem == 14 && pi->semantic_idx == 0) kind = 2;
                                     else if (sem == 6 || sem == 7) kind = 3;
                                     else if (sem == 9) kind = 4;
                                     else if (sem == 5) kind = 5;
@@ -1738,8 +1749,6 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     } else {
         return;
     }
-
-    glUseProgram(m_default_shader_program);
 
     bool is_fbo_blit = false;
     if (has_uv && m_current_ftextures[0] != 0 && m_active_fbo_va != 0) {
@@ -1832,7 +1841,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     float vs_mparam1[4] = {1.0f, 1.0f, 1.0f, 0.0f};
     float shadow_col[4] = {0.65f, 0.70f, 0.80f, 0.5f};
     float fog_col[4] = {0.75f, 0.88f, 1.0f, 0.0f};
-    std::vector<float> bones_data;
+    static float bones_data[64 * 16];
+    uint32_t uploaded_bones = 0;
 
     if (!is_fbo_blit && vp_it != m_vprogs.end()) {
         for (const auto& p : vp_it->second.params) {
@@ -1844,8 +1854,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 uint32_t num_bones = std::min<uint32_t>(64u, total_floats / stride_f);
                 const float* bptr = get_ubuf_floats(m_vubufs, p.container_idx, p.res_index, num_bones * stride_f);
                 if (bptr && num_bones > 0) {
-                    bones_data.assign(64 * 16, 0.0f);
-                    for (uint32_t b = 0; b < 64; ++b) {
+                    std::memset(bones_data, 0, num_bones * 16 * sizeof(float));
+                    for (uint32_t b = 0; b < num_bones; ++b) {
                         bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
                     }
                     bool any_valid = false;
@@ -1870,7 +1880,10 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                             any_valid = true;
                         }
                     }
-                    if (any_valid) use_skin = 1;
+                    if (any_valid) {
+                        use_skin = 1;
+                        uploaded_bones = num_bones;
+                    }
                 }
             } else if (total_floats == 16) {
                 const float* mf = get_ubuf_floats(m_vubufs, p.container_idx, p.res_index, 16);
@@ -2094,8 +2107,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         // Remap Vita [0,1] NDC Z -> OpenGL [-1,1] for 3D perspective draws so characters match 3D stage depth!
         glUniform1i(m_cel_loc.uRemapDepth, (!is_ortho_ui) ? 1 : 0);
         glUniform1f(m_cel_loc.uOutlineWidth, is_outline_pass ? outline_width : 0.0f);
-        if (use_skin && !bones_data.empty()) {
-            glUniformMatrix4fv(m_cel_loc.uBones, 64, GL_FALSE, bones_data.data());
+        if (use_skin && uploaded_bones > 0) {
+            glUniformMatrix4fv(m_cel_loc.uBones, static_cast<GLsizei>(uploaded_bones), GL_FALSE, bones_data);
         }
         // Never apply 3D directional/cel lighting to orthographic 2D/UI/Flash animations
         glUniform1i(m_cel_loc.uUseLighting, (!is_ortho_ui && has_normal) ? 1 : 0);
@@ -2138,15 +2151,37 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
 
     static bool s_vao_init = false;
     static size_t s_vbo_cap = 0;
+    static size_t s_vbo_off = 0;
     static size_t s_ebo_cap = 0;
+    static size_t s_ebo_off = 0;
     glBindVertexArray(m_default_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_default_vbo);
     const size_t vbo_bytes = verts.size() * sizeof(OutVert);
-    if (vbo_bytes > s_vbo_cap) {
-        s_vbo_cap = std::max<size_t>(vbo_bytes * 2, 262144);
+    // Align VBO write offset to sizeof(OutVert) so glDrawElementsBaseVertex works directly
+    const size_t vbo_stride = sizeof(OutVert);
+    if (s_vbo_cap == 0 || vbo_bytes > s_vbo_cap) {
+        s_vbo_cap = std::max<size_t>(vbo_bytes * 4, 8u * 1024u * 1024u);
+        // Make sure capacity is a multiple of vbo_stride
+        s_vbo_cap = ((s_vbo_cap + vbo_stride - 1) / vbo_stride) * vbo_stride;
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
+        s_vbo_off = 0;
+    } else if (s_vbo_off + vbo_bytes > s_vbo_cap) {
+        // Orphan the buffer when wrapping around the ring (zero CPU-GPU stall)
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
+        s_vbo_off = 0;
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(vbo_bytes), verts.data());
+    const GLint base_vertex = static_cast<GLint>(s_vbo_off / vbo_stride);
+    void* vbo_dst = glMapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
+                                     static_cast<GLsizeiptr>(vbo_bytes),
+                                     GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (vbo_dst) {
+        std::memcpy(vbo_dst, verts.data(), vbo_bytes);
+        glUnmapBuffer(GL_ARRAY_BUFFER);
+    } else {
+        glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
+                        static_cast<GLsizeiptr>(vbo_bytes), verts.data());
+    }
+    s_vbo_off += vbo_bytes;
 
     if (!s_vao_init) {
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, pos));
@@ -2166,11 +2201,26 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     }
 
     const size_t ebo_bytes = indices.size() * sizeof(uint32_t);
-    if (ebo_bytes > s_ebo_cap) {
-        s_ebo_cap = std::max<size_t>(ebo_bytes * 2, 131072);
+    if (s_ebo_cap == 0 || ebo_bytes > s_ebo_cap) {
+        s_ebo_cap = std::max<size_t>(ebo_bytes * 4, 4u * 1024u * 1024u);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
+        s_ebo_off = 0;
+    } else if (s_ebo_off + ebo_bytes > s_ebo_cap) {
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
+        s_ebo_off = 0;
     }
-    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ebo_bytes), indices.data());
+    const size_t draw_ebo_off = s_ebo_off;
+    void* ebo_dst = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
+                                     static_cast<GLsizeiptr>(ebo_bytes),
+                                     GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (ebo_dst) {
+        std::memcpy(ebo_dst, indices.data(), ebo_bytes);
+        glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    } else {
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
+                        static_cast<GLsizeiptr>(ebo_bytes), indices.data());
+    }
+    s_ebo_off += ebo_bytes;
 
     GLenum gl_prim = GL_TRIANGLES;
     switch (prim_type) {
@@ -2381,7 +2431,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         }
     }
 
-    glDrawElements(gl_prim, static_cast<GLsizei>(index_count), GL_UNSIGNED_INT, nullptr);
+    glDrawElementsBaseVertex(gl_prim, static_cast<GLsizei>(index_count), GL_UNSIGNED_INT,
+                             reinterpret_cast<const void*>(draw_ebo_off), base_vertex);
 
     if (m_active_fbo_va == 0 && is_fbo_blit) {
         m_drew_to_default_fb = true;
@@ -2671,7 +2722,11 @@ void GPURenderer::swap_buffers() {
         fps_cap = m_fps_limit.load(std::memory_order_acquire);
         use_vsync = m_vsync.load(std::memory_order_acquire);
         if (m_swap_interval_dirty.exchange(false, std::memory_order_acq_rel)) {
-            SDL_GL_SetSwapInterval((fps_cap == 60 && use_vsync) ? 1 : 0);
+            if (fps_cap == 60 && use_vsync) {
+                if (SDL_GL_SetSwapInterval(-1) != 0) SDL_GL_SetSwapInterval(1);
+            } else {
+                SDL_GL_SetSwapInterval(0);
+            }
         }
 
         int dw = 960, dh = 544;
@@ -2717,14 +2772,20 @@ void GPURenderer::swap_buffers() {
         SDL_GL_SwapWindow(m_window);
     }
 
-    // Software frame pacer for 30 / 120 FPS (or 60 FPS when VSync is disabled)
+    // Hybrid sleep + spin software frame pacer for smooth, stutter-free frame times
     if (fps_cap > 0 && !(fps_cap == 60 && use_vsync)) {
         auto frame_dur = std::chrono::microseconds(1000000 / fps_cap);
         m_next_frame_time += frame_dur;
         auto now = std::chrono::steady_clock::now();
         if (m_next_frame_time > now) {
-            std::this_thread::sleep_until(m_next_frame_time);
-        } else {
+            auto sleep_margin = std::chrono::microseconds(1500);
+            if (m_next_frame_time - now > sleep_margin) {
+                std::this_thread::sleep_until(m_next_frame_time - sleep_margin);
+            }
+            while (std::chrono::steady_clock::now() < m_next_frame_time) {
+                std::this_thread::yield();
+            }
+        } else if (now - m_next_frame_time > frame_dur * 2) {
             m_next_frame_time = now;
         }
     }
