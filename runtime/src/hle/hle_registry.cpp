@@ -2351,11 +2351,13 @@ static uint32_t g_display_queue_cb_size = 0;
     });
 
     register_handler(0x2AE22788, "SceGxm", "sceGxmTextureGetUAddrMode", [](CPUContext* ctx, PALMemory& mem) {
-        ctx->r[0] = 0;
+        uint32_t tex_va = ctx->r[0];
+        ctx->r[0] = (tex_va >= 0x10000) ? ((mem.read32(tex_va + 0) >> 6) & 0x7u) : 0;
     });
 
     register_handler(0x46136CA9, "SceGxm", "sceGxmTextureGetVAddrMode", [](CPUContext* ctx, PALMemory& mem) {
-        ctx->r[0] = 0;
+        uint32_t tex_va = ctx->r[0];
+        ctx->r[0] = (tex_va >= 0x10000) ? ((mem.read32(tex_va + 0) >> 3) & 0x7u) : 0;
     });
 
     register_handler(0xF65D4917, "SceGxm", "sceGxmTextureGetType", [](CPUContext* ctx, PALMemory& mem) {
@@ -2423,10 +2425,26 @@ static uint32_t g_display_queue_cb_size = 0;
     });
 
     register_handler(0x4281763E, "SceGxm", "sceGxmTextureSetUAddrMode", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t tex_va = ctx->r[0];
+        uint32_t mode = ctx->r[1] & 0x7u;
+        if (tex_va >= 0x10000) {
+            uint32_t w0 = mem.read32(tex_va + 0);
+            w0 = (w0 & ~(0x7u << 6)) | (mode << 6);
+            mem.write32(tex_va + 0, w0);
+            GPURenderer::instance().set_texture_addr_mode(tex_va, false, mode);
+        }
         ctx->r[0] = 0;
     });
 
     register_handler(0x126CDAA3, "SceGxm", "sceGxmTextureSetVAddrMode", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t tex_va = ctx->r[0];
+        uint32_t mode = ctx->r[1] & 0x7u;
+        if (tex_va >= 0x10000) {
+            uint32_t w0 = mem.read32(tex_va + 0);
+            w0 = (w0 & ~(0x7u << 3)) | (mode << 3);
+            mem.write32(tex_va + 0, w0);
+            GPURenderer::instance().set_texture_addr_mode(tex_va, true, mode);
+        }
         ctx->r[0] = 0;
     });
 
@@ -2598,6 +2616,8 @@ static uint32_t g_display_queue_cb_size = 0;
                 }
             }
             GPURenderer::instance().register_texture(tex_va, data_va, w, h, 0, tex_fmt, tex_type, false);
+            GPURenderer::instance().set_texture_addr_mode(tex_va, false, (w0 >> 6) & 0x7u);
+            GPURenderer::instance().set_texture_addr_mode(tex_va, true, (w0 >> 3) & 0x7u);
             if (pal_va >= 0x10000) {
                 GPURenderer::instance().set_texture_palette(tex_va, pal_va);
             }

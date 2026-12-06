@@ -493,7 +493,7 @@ void GPURenderer::init_default_shaders() {
                 col *= texture(uTexture, FragTexCoord);
             }
             if (uHasMaskTexture != 0) {
-                vec4 mtex = texture(uMaskTexture, clamp(FragMaskTexCoord, vec2(0.002), vec2(0.998)));
+                vec4 mtex = texture(uMaskTexture, FragMaskTexCoord);
                 float maskA = min(mtex.a, max(mtex.r, max(mtex.g, mtex.b)));
                 col.a *= maskA;
             }
@@ -677,7 +677,7 @@ void GPURenderer::init_default_shaders() {
                 col *= texture(uTexture, FragTexCoord);
             }
             if (uHasMaskTexture != 0) {
-                vec4 mtex = texture(uMaskTexture, clamp(FragMaskTexCoord, vec2(0.002), vec2(0.998)));
+                vec4 mtex = texture(uMaskTexture, FragMaskTexCoord);
                 float maskA = min(mtex.a, max(mtex.r, max(mtex.g, mtex.b)));
                 col.a *= maskA;
             }
@@ -884,6 +884,17 @@ void GPURenderer::set_texture_palette(uint32_t tex_va, uint32_t palette_va) {
     if (st.palette_va == palette_va) return;
     st.palette_va = palette_va;
     st.uploaded = false;
+}
+
+void GPURenderer::set_texture_addr_mode(uint32_t tex_va, bool is_v, uint32_t mode) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto& st = m_textures[tex_va];
+    uint8_t m = static_cast<uint8_t>(mode & 0x7u);
+    if (is_v) {
+        if (st.v_addr_mode != m) { st.v_addr_mode = m; st.wrap_dirty = true; }
+    } else {
+        if (st.u_addr_mode != m) { st.u_addr_mode = m; st.wrap_dirty = true; }
+    }
 }
 
 static std::vector<GxpParamInfo> parse_gxp_params(const uint8_t* mem_base, uint32_t gxp_va) {
@@ -1122,11 +1133,58 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
     uint32_t base_fmt = tex.format & 0x9F000000u;
     uint32_t swizzle = (tex.format >> 12) & 0x7u;
 
+    auto apply_texture_wrap = [](GxmTextureState& t) {
+        static int s_mirror_clamp_ok = -1;
+        if (s_mirror_clamp_ok < 0) {
+            glGetError();
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x8743); // GL_MIRROR_CLAMP_TO_EDGE
+            s_mirror_clamp_ok = (glGetError() == GL_NO_ERROR) ? 1 : 0;
+        }
+        auto to_gl_wrap = [](uint8_t mode) -> GLint {
+            switch (mode & 0x7u) {
+                case 0: return GL_REPEAT;          // SCE_GXM_TEXTURE_ADDR_REPEAT
+                case 1: return GL_MIRRORED_REPEAT; // SCE_GXM_TEXTURE_ADDR_MIRROR
+                case 2: return GL_CLAMP_TO_EDGE;   // SCE_GXM_TEXTURE_ADDR_CLAMP
+                case 3: return s_mirror_clamp_ok ? static_cast<GLint>(0x8743) : GL_MIRRORED_REPEAT; // SCE_GXM_TEXTURE_ADDR_MIRROR_CLAMP
+                case 4: return GL_REPEAT;          // SCE_GXM_TEXTURE_ADDR_REPEAT_IGNORE_BORDER
+                case 5: return GL_CLAMP_TO_BORDER; // SCE_GXM_TEXTURE_ADDR_CLAMP_FULL_BORDER
+                case 6: return GL_CLAMP_TO_EDGE;   // SCE_GXM_TEXTURE_ADDR_CLAMP_IGNORE_BORDER
+                case 7: return GL_CLAMP_TO_BORDER; // SCE_GXM_TEXTURE_ADDR_CLAMP_HALF_BORDER
+                default: return GL_REPEAT;
+            }
+        };
+        GLint ws = to_gl_wrap(t.u_addr_mode);
+        GLint wt = to_gl_wrap(t.v_addr_mode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
+        if (ws == GL_CLAMP_TO_BORDER || wt == GL_CLAMP_TO_BORDER) {
+            static const float k_zero_border[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, k_zero_border);
+        }
+        t.wrap_dirty = false;
+    };
+
+    static const bool s_dump_vfx_tex = (std::getenv("SK_DUMP_VFX") != nullptr && std::string(std::getenv("SK_DUMP_VFX")) == "1");
+    if (s_dump_vfx_tex) {
+        static std::set<uint64_t> s_seen_tfmt;
+        uint64_t tkey = (static_cast<uint64_t>(tex.format) << 16) | (static_cast<uint64_t>(tex.u_addr_mode) << 8) | tex.v_addr_mode;
+        if (s_seen_tfmt.insert(tkey).second) {
+            std::cout << "[VFX-TEX] fmt=0x" << std::hex << tex.format << " base=0x" << base_fmt
+                      << " swz=" << std::dec << swizzle
+                      << " u_addr=" << (int)tex.u_addr_mode << " v_addr=" << (int)tex.v_addr_mode
+                      << " " << w << "x" << h << "\n";
+        }
+    }
+
     // Fast 32-point sampled content hash for uncompressed CPU-written textures (subtitles, dynamic fonts, video)
     // Only re-hash at most once per frame per texture to avoid redundant RAM scans in combat!
     bool is_yuv_video = (base_fmt == 0x90000000u || base_fmt == 0x91000000u || base_fmt == 0x92000000u);
     bool is_uncompressed = (base_fmt != 0x85000000u && base_fmt != 0x86000000u && base_fmt != 0x87000000u);
     if (tex.uploaded && tex.gl_tex_id != 0 && (!is_uncompressed || tex.last_hash_frame == m_frame_count)) {
+        if (tex.wrap_dirty && !is_yuv_video) {
+            glBindTexture(GL_TEXTURE_2D, tex.gl_tex_id);
+            apply_texture_wrap(tex);
+        }
         return tex.gl_tex_id;
     }
     uint64_t cur_hash = 0;
@@ -1149,6 +1207,10 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
 
     if (tex.uploaded && tex.gl_tex_id != 0) {
         if (!is_uncompressed || cur_hash == 0 || cur_hash == tex.content_hash) {
+            if (tex.wrap_dirty && !is_yuv_video) {
+                glBindTexture(GL_TEXTURE_2D, tex.gl_tex_id);
+                apply_texture_wrap(tex);
+            }
             return tex.gl_tex_id;
         }
     }
@@ -1160,8 +1222,7 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
     glBindTexture(GL_TEXTURE_2D, tex.gl_tex_id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    apply_texture_wrap(tex);
     bool is_swizzled = (tex.type == 0x00000000u || tex.type == 0xA0000000u);
     bool is_tiled = (tex.type == 0x80000000u);
 

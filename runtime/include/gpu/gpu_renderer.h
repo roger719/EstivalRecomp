@@ -115,6 +115,9 @@ struct GxmTextureState {
     uint32_t stride = 0;
     uint32_t format = 0;
     uint32_t type = 0;
+    uint8_t u_addr_mode = 0; // SceGxmTextureAddrMode (0=REPEAT, 1=MIRROR, 2=CLAMP, 3=MIRROR_CLAMP, 5/7=CLAMP_BORDER)
+    uint8_t v_addr_mode = 0;
+    bool wrap_dirty = true;
     GLuint gl_tex_id = 0;
     bool uploaded = false;
     uint64_t content_hash = 0;
@@ -275,6 +278,7 @@ public:
     void register_texture(uint32_t tex_va, uint32_t data_va, uint32_t w, uint32_t h, uint32_t stride, uint32_t format, uint32_t type, bool force_reupload = false);
     void invalidate_texture_data(uint32_t data_va);
     void set_texture_palette(uint32_t tex_va, uint32_t palette_va);
+    void set_texture_addr_mode(uint32_t tex_va, bool is_v, uint32_t mode);
     void register_vertex_program(uint32_t prog_va, uint32_t gxp_va, const std::vector<GxmAttrDesc>& attrs, const std::vector<GxmStreamDesc>& streams, const uint8_t* mem_base = nullptr);
     void register_fragment_program(uint32_t prog_va, uint32_t gxp_va, uint32_t blend_info, const uint8_t* mem_base = nullptr);
 
