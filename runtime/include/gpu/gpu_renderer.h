@@ -95,6 +95,7 @@ struct GxmVertexProgramState {
     std::vector<GxmAttrDesc> attributes;
     std::vector<GxmStreamDesc> streams;
     std::vector<GxpParamInfo> params;
+    bool has_uv_xform_param = false;
 };
 
 struct GxmFragmentProgramState {

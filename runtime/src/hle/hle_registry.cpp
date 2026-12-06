@@ -12,6 +12,7 @@
 #include <set>
 #include <map>
 #include <unordered_map>
+#include <deque>
 #include <filesystem>
 #include <algorithm>
 #include <thread>
@@ -64,10 +65,10 @@ static std::mutex g_event_flags_mtx;
 
 // Synchronize OS_Thread [CpuFunc] and OS_Thread [GpuFunc]:
 // On PS Vita, GpuFunc only records GXM commands (~1ms) so CpuFunc can compute frame N+1 in parallel.
-// On PC, GpuFunc executes synchronous OpenGL draws (~6-10ms) while -Og CpuFunc finishes in ~2ms,
+// On PC, GpuFunc executes synchronous OpenGL draws (~6-15ms) while -Og CpuFunc finishes in ~2ms,
 // which caused CpuFunc to overwrite character/camera/bone matrices mid-frame (stutters + 1-frame-lagged outline).
-// Deferring GpuFunc's wake signal to CpuFunc until sceDisplaySetFrameBuf (before swap_buffers) keeps
-// frame N completely coherent while still letting CpuFunc compute frame N+1 during swap/vsync!
+// Deferring CpuFunc's wake (bit 0x2) until GpuFunc finishes frame N and signals bit 0x10 keeps
+// frame N completely coherent AND gives CpuFunc a jitter-free delta-time (0x81b609f0)!
 static std::atomic<uint32_t> g_cpu_thread_uid{0};
 static std::atomic<uint32_t> g_gpu_thread_uid{0};
 static std::mutex g_deferred_wake_mtx;
@@ -1353,22 +1354,24 @@ static uint32_t g_display_queue_cb_size = 0;
     };
     static std::mutex g_ult_pool_mtx;
     static std::condition_variable g_ult_pool_cv;
-    static std::vector<UltJob> g_ult_job_queue;
+    static std::deque<UltJob> g_ult_job_queue;
     static bool g_ult_workers_started = false;
 
     auto ensure_ult_workers = []() {
         std::lock_guard<std::mutex> lk(g_ult_pool_mtx);
         if (g_ult_workers_started) return;
         g_ult_workers_started = true;
-        for (int w = 0; w < 8; ++w) {
+        // Match PS Vita's 3 game CPU cores and execute jobs in FIFO order to avoid
+        // starving early-joined jobs or thrashing shared guest LwMutexes in heavy combat.
+        for (int w = 0; w < 3; ++w) {
             std::thread([]() {
                 while (true) {
                     UltJob job{};
                     {
                         std::unique_lock<std::mutex> lk(g_ult_pool_mtx);
                         g_ult_pool_cv.wait(lk, [] { return !g_ult_job_queue.empty(); });
-                        job = std::move(g_ult_job_queue.back());
-                        g_ult_job_queue.pop_back();
+                        job = std::move(g_ult_job_queue.front());
+                        g_ult_job_queue.pop_front();
                     }
                     CPUContext thread_ctx;
                     thread_ctx.mem_base = job.mem->get_base();
@@ -1399,8 +1402,10 @@ static uint32_t g_display_queue_cb_size = 0;
         }
     };
 
+    static std::atomic<uint64_t> g_ult_jobs_submitted{0};
     register_handler(0xB1290375, "SceUlt", "_sceUltUlthreadCreate", [=](CPUContext* ctx, PALMemory& mem) {
         ensure_ult_workers();
+        g_ult_jobs_submitted.fetch_add(1, std::memory_order_relaxed);
         uint32_t ulthread_va = ctx->r[0];
         uint32_t name_va = ctx->r[1];
         uint32_t entry_va = ctx->r[2];
@@ -2614,9 +2619,10 @@ static uint32_t g_display_queue_cb_size = 0;
         if (ubuf_va >= 0x10000 && param_va >= 0x10000 && src_va >= 0x10000 && comp_cnt > 0 && comp_cnt <= 4096) {
             uint32_t res_idx = mem.read32(param_va + 12);
             uint32_t dst_va = ubuf_va + (res_idx + comp_off) * 4;
-            std::vector<uint8_t> tmp(comp_cnt * 4);
-            mem.read_bytes(src_va, tmp.data(), tmp.size());
-            mem.write_bytes(dst_va, tmp.data(), tmp.size());
+            size_t nbytes = static_cast<size_t>(comp_cnt) * 4;
+            if (!mem.is_invalid_range(src_va, nbytes) && !mem.is_invalid_range(dst_va, nbytes)) {
+                std::memmove(mem.get_base() + dst_va, mem.get_base() + src_va, nbytes);
+            }
         }
         ctx->r[0] = 0;
     });
@@ -2748,9 +2754,50 @@ static uint32_t g_display_queue_cb_size = 0;
     });
 
     register_handler(0x7A410B64, "SceDisplayUser", "sceDisplaySetFrameBuf", [](CPUContext* ctx, PALMemory& mem) {
-        // All OpenGL draw calls for frame N are complete: wake CpuFunc now so it can prepare frame N+1 during swap/pacing
-        flush_deferred_cpu_wake();
+        // Present & pace frame N. CpuFunc stays deferred until GpuFunc completes its post-swap
+        // bookkeeping & internal frame limiter (0x812260be) and signals EventFlag bit 0x10,
+        // ensuring zero CpuFunc/GpuFunc race AND a rock-steady delta-time (0x81b609f0)!
         GPURenderer::instance().swap_buffers();
+
+        static const bool s_perf_trace = (std::getenv("SK_PERF_TRACE") != nullptr && std::string(std::getenv("SK_PERF_TRACE")) == "1");
+        if (s_perf_trace) {
+            static auto s_prev_frame = std::chrono::steady_clock::now();
+            static auto s_last_report = s_prev_frame;
+            static uint64_t s_prev_ult = 0;
+            static uint32_t s_frames = 0;
+            static double s_ms_min = 1e9, s_ms_max = 0.0, s_ms_sum = 0.0;
+            static float s_dt_min = 1e9f, s_dt_max = 0.0f, s_dt_sum = 0.0f;
+            auto now = std::chrono::steady_clock::now();
+            double fms = std::chrono::duration<double, std::milli>(now - s_prev_frame).count();
+            s_prev_frame = now;
+            float dt_frames = u32_to_float(mem.read32(0x81b609f0));
+            s_frames++;
+            if (fms < s_ms_min) s_ms_min = fms;
+            if (fms > s_ms_max) s_ms_max = fms;
+            s_ms_sum += fms;
+            if (dt_frames < s_dt_min) s_dt_min = dt_frames;
+            if (dt_frames > s_dt_max) s_dt_max = dt_frames;
+            s_dt_sum += dt_frames;
+            double rep_ms = std::chrono::duration<double, std::milli>(now - s_last_report).count();
+            if (rep_ms >= 1000.0 && s_frames > 0) {
+                uint64_t cur_ult = g_ult_jobs_submitted.load(std::memory_order_relaxed);
+                uint32_t fps_mode = mem.read32(0x81b609d8);
+                int32_t game_fps = static_cast<int32_t>(mem.read32(0x81b609dc));
+                float scale = u32_to_float(mem.read32(0x81b609e0));
+                std::cout << "[PERF] fps=" << s_frames
+                          << " frame_ms(min/avg/max)=" << std::fixed << std::setprecision(1)
+                          << s_ms_min << "/" << (s_ms_sum / s_frames) << "/" << s_ms_max
+                          << " dt_frames(min/avg/max)=" << std::setprecision(2)
+                          << s_dt_min << "/" << (s_dt_sum / s_frames) << "/" << s_dt_max
+                          << " mode=" << fps_mode << " game_fps=" << game_fps << " scale=" << scale
+                          << " ult_jobs/s=" << (cur_ult - s_prev_ult) << std::defaultfloat << "\n";
+                s_prev_ult = cur_ult;
+                s_frames = 0;
+                s_ms_min = 1e9; s_ms_max = 0.0; s_ms_sum = 0.0;
+                s_dt_min = 1e9f; s_dt_max = 0.0f; s_dt_sum = 0.0f;
+                s_last_report = now;
+            }
+        }
         ctx->r[0] = 0;
     });
 
@@ -2812,6 +2859,32 @@ static uint32_t g_display_queue_cb_size = 0;
         ctx->r[0] = 0;
     });
     register_handler(0x7D9864A8, "SceDisplay", "sceDisplayWaitSetFrameBufMulti", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t vcount = ctx->r[0];
+        if (vcount == 0) vcount = 1;
+        if (vcount > 4) vcount = 4;
+        // Pace presentation BEFORE sceDisplaySetFrameBuf (swap_buffers) so every frame hits the
+        // screen at a rock-steady cadence (e.g. 33.334ms for vcount=2 / 30 FPS) regardless of
+        // variable enemy draw times, AND so GpuFunc's post-swap limiter (0x812260be) exits immediately!
+        static bool s_vblank_init = false;
+        static std::chrono::steady_clock::time_point s_next_vblank;
+        auto period = std::chrono::microseconds(static_cast<int64_t>(vcount) * 16667);
+        auto now = std::chrono::steady_clock::now();
+        if (!s_vblank_init) {
+            s_next_vblank = now + period;
+            s_vblank_init = true;
+        } else if (now < s_next_vblank) {
+            auto sleep_margin = std::chrono::microseconds(1500);
+            if (s_next_vblank - now > sleep_margin) {
+                std::this_thread::sleep_until(s_next_vblank - sleep_margin);
+            }
+            while (std::chrono::steady_clock::now() < s_next_vblank) {
+                std::this_thread::yield();
+            }
+            s_next_vblank += period;
+        } else {
+            // Missed target (heavy spike): re-anchor to now so the next frame aligns with 0x812260be
+            s_next_vblank = now + period;
+        }
         ctx->r[0] = 0;
     });
 
@@ -3384,10 +3457,28 @@ static uint32_t g_display_queue_cb_size = 0;
     };
     static std::unordered_map<uint32_t, std::shared_ptr<LwCondObj>> g_lwcond_map;
 
-    auto get_mutex = [](std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>>& mp, uint32_t key) {
-        std::lock_guard<std::mutex> lk(g_sync_map_mtx);
-        auto& p = mp[key];
-        if (!p) p = std::make_shared<std::recursive_mutex>();
+    auto get_mutex = [](std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>>& mp, uint32_t key) -> std::shared_ptr<std::recursive_mutex> {
+        struct MtxCacheEntry {
+            const void* map_id = nullptr;
+            uint32_t key = 0;
+            std::shared_ptr<std::recursive_mutex> mtx;
+        };
+        static thread_local MtxCacheEntry tl_cache[8];
+        const void* mid = static_cast<const void*>(&mp);
+        uint32_t slot = (key ^ (key >> 4) ^ (key >> 11)) & 7u;
+        if (tl_cache[slot].map_id == mid && tl_cache[slot].key == key && tl_cache[slot].mtx) {
+            return tl_cache[slot].mtx;
+        }
+        std::shared_ptr<std::recursive_mutex> p;
+        {
+            std::lock_guard<std::mutex> lk(g_sync_map_mtx);
+            auto& ref = mp[key];
+            if (!ref) ref = std::make_shared<std::recursive_mutex>();
+            p = ref;
+        }
+        tl_cache[slot].map_id = mid;
+        tl_cache[slot].key = key;
+        tl_cache[slot].mtx = p;
         return p;
     };
 
@@ -3728,7 +3819,21 @@ static uint32_t g_display_queue_cb_size = 0;
 
 
     register_handler(0xE9F973B1, "SceLibKernel", "sceKernelGetProcessTimeLow", [](CPUContext* ctx, PALMemory& mem) {
+        static thread_local uint64_t tl_last_us = 0;
+        static thread_local uint32_t tl_spin_cnt = 0;
         uint64_t us = g_vclock.get();
+        // Detect tight busy-wait polling (e.g., GpuFunc frame limiter at 0x812260be) so it doesn't
+        // burn 100% of a CPU core or starve OS/SceUlt worker threads.
+        if (us - tl_last_us < 250) {
+            if (++tl_spin_cnt >= 16) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                us = g_vclock.get();
+                tl_spin_cnt = 0;
+            }
+        } else {
+            tl_spin_cnt = 0;
+        }
+        tl_last_us = us;
         ctx->r[0] = static_cast<uint32_t>(us & 0xFFFFFFFF);
     });
 

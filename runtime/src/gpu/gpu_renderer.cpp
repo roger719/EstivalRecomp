@@ -941,7 +941,14 @@ static std::vector<GxpParamInfo> parse_gxp_params(const uint8_t* mem_base, uint3
 void GPURenderer::register_vertex_program(uint32_t prog_va, uint32_t gxp_va, const std::vector<GxmAttrDesc>& attrs, const std::vector<GxmStreamDesc>& streams, const uint8_t* mem_base) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto params = parse_gxp_params(mem_base, gxp_va);
-    m_vprogs[prog_va] = GxmVertexProgramState{prog_va, gxp_va, attrs, streams, std::move(params)};
+    bool has_uv_xform = false;
+    for (const auto& p : params) {
+        if (p.role == GxpParamRole::UvOffset || p.role == GxpParamRole::UvScale) {
+            has_uv_xform = true;
+            break;
+        }
+    }
+    m_vprogs[prog_va] = GxmVertexProgramState{prog_va, gxp_va, attrs, streams, std::move(params), has_uv_xform};
 }
 
 void GPURenderer::register_fragment_program(uint32_t prog_va, uint32_t gxp_va, uint32_t blend_info, const uint8_t* mem_base) {
@@ -1506,8 +1513,11 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     static std::unordered_map<uint64_t, bool> s_reflected_pairs;
     static int s_real_tex_dumps = 0;
     uint64_t pair_key = (static_cast<uint64_t>(m_current_vprog) << 32) | m_current_fprog;
-    bool is_real_tex = (m_current_ftextures[0] != 0 && m_textures.count(m_current_ftextures[0]) &&
-                        m_textures[m_current_ftextures[0]].data_va != 0x60000000u);
+    bool is_real_tex = false;
+    if ((s_debug_gpu || !m_cap_criware_saved) && m_current_ftextures[0] != 0) {
+        auto tit = m_textures.find(m_current_ftextures[0]);
+        is_real_tex = (tit != m_textures.end() && tit->second.data_va != 0x60000000u);
+    }
     bool should_dump = s_debug_gpu && (!s_dumped_pairs[pair_key] || (is_real_tex && s_real_tex_dumps < 5));
     if (should_dump && is_real_tex && s_real_tex_dumps < 5) s_real_tex_dumps++;
 
@@ -1552,14 +1562,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     bool mesh_cache_eligible = false;
     GLuint cached_vao = 0;
     if (!should_dump && index_count >= 36 && vp_it != m_vprogs.end() && !vp_it->second.streams.empty() && m_current_vstreams[0] >= 0x10000) {
-        bool vprog_has_uv_xform = false;
-        for (const auto& p : vp_it->second.params) {
-            if (p.role == GxpParamRole::UvOffset || p.role == GxpParamRole::UvScale) {
-                vprog_has_uv_xform = true;
-                break;
-            }
-        }
-        if (!vprog_has_uv_xform) {
+        if (!vp_it->second.has_uv_xform_param) {
             mesh_cache_eligible = true;
             mesh_key = static_cast<uint64_t>(m_current_vprog) * 0x9E3779B97F4A7C15ULL
                      ^ (static_cast<uint64_t>(m_current_vstreams[0]) << 17)
@@ -1916,7 +1919,16 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     float shadow_col[4] = {0.65f, 0.70f, 0.80f, 0.5f};
     float fog_col[4] = {0.75f, 0.88f, 1.0f, 0.0f};
     static float bones_data[64 * 16];
+    static uint64_t s_last_bones_frame = ~0ULL;
+    static const float* s_last_bones_ptr = nullptr;
+    static uint32_t s_last_bones_cnt = 0;
+    static uint32_t s_last_bones_stride = 0;
+    static uint64_t s_last_bones_sig = 0;
     uint32_t uploaded_bones = 0;
+    bool bones_dirty = true;
+    const float* cur_bones_ptr = nullptr;
+    uint32_t cur_bones_stride = 0;
+    uint64_t cur_bones_sig = 0;
 
     if (!is_fbo_blit && vp_it != m_vprogs.end()) {
         for (const auto& p : vp_it->second.params) {
@@ -1928,35 +1940,53 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 uint32_t num_bones = std::min<uint32_t>(64u, total_floats / stride_f);
                 const float* bptr = get_ubuf_floats(m_vubufs, p.container_idx, p.res_index, num_bones * stride_f);
                 if (bptr && num_bones > 0) {
-                    std::memset(bones_data, 0, sizeof(bones_data));
-                    for (uint32_t b = 0; b < 64; ++b) {
-                        bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
-                    }
-                    bool any_valid = false;
-                    for (uint32_t b = 0; b < num_bones; ++b) {
-                        const float* bm = bptr + b * stride_f;
-                        bool ok = true;
-                        float bsum = 0.0f;
-                        for (uint32_t k = 0; k < stride_f; ++k) {
-                            if (!std::isfinite(bm[k]) || std::fabs(bm[k]) > 1e5f) { ok = false; break; }
-                            bsum += std::fabs(bm[k]);
-                        }
-                        if (ok && bsum > 0.1f) {
-                            if (stride_f == 16) {
-                                std::memcpy(&bones_data[b * 16], bm, 16 * sizeof(float));
-                            } else {
-                                float* dst = &bones_data[b * 16];
-                                dst[0]=bm[0]; dst[4]=bm[1]; dst[8]=bm[2];  dst[12]=bm[3];
-                                dst[1]=bm[4]; dst[5]=bm[5]; dst[9]=bm[6];  dst[13]=bm[7];
-                                dst[2]=bm[8]; dst[6]=bm[9]; dst[10]=bm[10]; dst[14]=bm[11];
-                                dst[3]=0.0f;  dst[7]=0.0f;  dst[11]=0.0f;  dst[15]=1.0f;
-                            }
-                            any_valid = true;
-                        }
-                    }
-                    if (any_valid) {
+                    uint64_t bsig = 14695981039346656037ULL;
+                    uint64_t s0 = 0, s1 = 0, s2 = 0;
+                    std::memcpy(&s0, bptr, 8);
+                    std::memcpy(&s1, bptr + (num_bones / 2) * stride_f, 8);
+                    std::memcpy(&s2, bptr + (num_bones - 1) * stride_f + (stride_f - 2), 8);
+                    bsig = ((bsig ^ s0) * 1099511628211ULL ^ s1) * 1099511628211ULL ^ s2;
+                    if (s_last_bones_frame == m_frame_count && s_last_bones_ptr == bptr &&
+                        s_last_bones_cnt == num_bones && s_last_bones_stride == stride_f &&
+                        s_last_bones_sig == bsig) {
                         use_skin = 1;
                         uploaded_bones = num_bones;
+                        bones_dirty = false;
+                    } else {
+                        std::memset(bones_data, 0, sizeof(bones_data));
+                        for (uint32_t b = 0; b < 64; ++b) {
+                            bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
+                        }
+                        bool any_valid = false;
+                        for (uint32_t b = 0; b < num_bones; ++b) {
+                            const float* bm = bptr + b * stride_f;
+                            bool ok = true;
+                            float bsum = 0.0f;
+                            for (uint32_t k = 0; k < stride_f; ++k) {
+                                if (!std::isfinite(bm[k]) || std::fabs(bm[k]) > 1e5f) { ok = false; break; }
+                                bsum += std::fabs(bm[k]);
+                            }
+                            if (ok && bsum > 0.1f) {
+                                if (stride_f == 16) {
+                                    std::memcpy(&bones_data[b * 16], bm, 16 * sizeof(float));
+                                } else {
+                                    float* dst = &bones_data[b * 16];
+                                    dst[0]=bm[0]; dst[4]=bm[1]; dst[8]=bm[2];  dst[12]=bm[3];
+                                    dst[1]=bm[4]; dst[5]=bm[5]; dst[9]=bm[6];  dst[13]=bm[7];
+                                    dst[2]=bm[8]; dst[6]=bm[9]; dst[10]=bm[10]; dst[14]=bm[11];
+                                    dst[3]=0.0f;  dst[7]=0.0f;  dst[11]=0.0f;  dst[15]=1.0f;
+                                }
+                                any_valid = true;
+                            }
+                        }
+                        if (any_valid) {
+                            use_skin = 1;
+                            uploaded_bones = num_bones;
+                            cur_bones_ptr = bptr;
+                            cur_bones_stride = stride_f;
+                            cur_bones_sig = bsig;
+                            bones_dirty = true;
+                        }
                     }
                 }
             } else if (total_floats == 16) {
@@ -2181,8 +2211,13 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         // Remap Vita [0,1] NDC Z -> OpenGL [-1,1] for 3D perspective draws so characters match 3D stage depth!
         glUniform1i(m_cel_loc.uRemapDepth, (!is_ortho_ui) ? 1 : 0);
         glUniform1f(m_cel_loc.uOutlineWidth, is_outline_pass ? outline_width : 0.0f);
-        if (use_skin && uploaded_bones > 0) {
+        if (use_skin && uploaded_bones > 0 && bones_dirty) {
             glUniformMatrix4fv(m_cel_loc.uBones, 64, GL_FALSE, bones_data);
+            s_last_bones_frame = m_frame_count;
+            s_last_bones_ptr = cur_bones_ptr;
+            s_last_bones_cnt = uploaded_bones;
+            s_last_bones_stride = cur_bones_stride;
+            s_last_bones_sig = cur_bones_sig;
         }
         // Never apply 3D directional/cel lighting to orthographic 2D/UI/Flash animations
         glUniform1i(m_cel_loc.uUseLighting, (!is_ortho_ui && has_normal) ? 1 : 0);
@@ -2228,8 +2263,10 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     if (cached_vao != 0) {
         glBindVertexArray(cached_vao);
     } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && (has_normal || has_skin) && !has_uv_xform) {
-        // Evict stale entries if cache grows above 1024 meshes
-        if (m_mesh_cache.size() >= 1024) {
+        // Evict stale entries if cache grows above 2048 meshes (throttled to once every 60 frames)
+        static uint64_t s_last_mesh_evict_frame = 0;
+        if (m_mesh_cache.size() >= 2048 && m_frame_count >= s_last_mesh_evict_frame + 60) {
+            s_last_mesh_evict_frame = m_frame_count;
             for (auto it = m_mesh_cache.begin(); it != m_mesh_cache.end(); ) {
                 if (m_frame_count > it->second.last_used_frame + 300) {
                     if (it->second.vao) glDeleteVertexArrays(1, &it->second.vao);
@@ -2751,91 +2788,61 @@ void GPURenderer::end_scene() {
     ScopedGLContext gl_guard(m_window, m_gl_context);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     m_active_fbo_va = 0;
-    m_frame_count++;
 
-    if (!m_cap_criware_saved && m_drew_real_tex_this_frame && m_tex_dump_count >= 3) {
-        m_pending_captures.push_back("captures/01_criware.bmp");
-        m_cap_criware_saved = true;
-    }
-    if (!m_cap_after_intro_saved && m_frame_count == 130) {
-        m_pending_captures.push_back("captures/02_after_intro.bmp");
-        m_cap_after_intro_saved = true;
-    }
-    if (!m_cap_title_menu_saved && m_draws_this_frame >= 10) {
-        std::cout << std::dec << "[GPU] Menu capture trigger: frame=" << m_frame_count
-                  << " draws_in_frame=" << m_draws_this_frame << "\n";
-        m_pending_captures.push_back("captures/03_title_menu.bmp");
-        m_cap_title_menu_saved = true;
-    }
-    if (!m_cap_3d_title_saved && m_frame_count >= 355 && m_draws_this_frame >= 50) {
-        std::cout << std::dec << "[GPU] 3D Title capture trigger: frame=" << m_frame_count
-                  << " draws_in_frame=" << m_draws_this_frame << "\n";
-        m_pending_captures.push_back("captures/04_3d_title.bmp");
-        m_cap_3d_title_saved = true;
-    }
-    if (!m_cap_menu_nav_saved && m_frame_count == 400) {
-        std::cout << std::dec << "[GPU] Menu Nav capture trigger: frame=" << m_frame_count
-                  << " draws_in_frame=" << m_draws_this_frame << "\n";
-        m_pending_captures.push_back("captures/05_menu_nav.bmp");
-        m_cap_menu_nav_saved = true;
-    }
-    if (!m_cap_later_saved && m_frame_count == 350) {
-        m_pending_captures.push_back("captures/04_later.bmp");
-        m_cap_later_saved = true;
-    }
-    if (!m_cap_main_menu_saved && m_frame_count == 600) {
-        std::cout << std::dec << "[GPU] Main Menu capture trigger: frame=" << m_frame_count
-                  << " draws_in_frame=" << m_draws_this_frame << "\n";
-        m_pending_captures.push_back("captures/06_main_menu.bmp");
-        m_cap_main_menu_saved = true;
-    }
-    if (!m_cap_gameplay_saved && m_frame_count >= 715 && m_draws_this_frame >= 100) {
-        std::cout << std::dec << "[GPU] 3D Scene capture trigger: frame=" << m_frame_count
-                  << " draws_in_frame=" << m_draws_this_frame << "\n";
-        m_pending_captures.push_back("captures/07_gameplay.bmp");
-        m_cap_gameplay_saved = true;
-    }
-    if (m_frame_count == 770) {
-        m_pending_captures.push_back("captures/08_hub_scrolled.bmp");
-    }
-    if (m_frame_count == 1000) {
-        m_pending_captures.push_back("captures/09_story_adv.bmp");
-    }
-    if (m_frame_count == 1250) {
-        m_pending_captures.push_back("captures/10_story_stage.bmp");
-    }
-    if (m_frame_count == 1420) {
-        m_pending_captures.push_back("captures/11_combat_3d.bmp");
+    static const bool s_debug_captures = (std::getenv("SK_DEBUG_CAPTURES") != nullptr && std::string(std::getenv("SK_DEBUG_CAPTURES")) == "1");
+    if (s_debug_captures) {
+        static uint64_t s_scene_count = 0;
+        s_scene_count++;
+        if (!m_cap_criware_saved && m_drew_real_tex_this_frame && m_tex_dump_count >= 3) {
+            m_pending_captures.push_back("captures/01_criware.bmp");
+            m_cap_criware_saved = true;
+        }
+        if (!m_cap_after_intro_saved && s_scene_count == 130) {
+            m_pending_captures.push_back("captures/02_after_intro.bmp");
+            m_cap_after_intro_saved = true;
+        }
+        if (!m_cap_title_menu_saved && m_draws_this_frame >= 10) {
+            std::cout << std::dec << "[GPU] Menu capture trigger: scene=" << s_scene_count
+                      << " draws_in_frame=" << m_draws_this_frame << "\n";
+            m_pending_captures.push_back("captures/03_title_menu.bmp");
+            m_cap_title_menu_saved = true;
+        }
+        if (!m_cap_3d_title_saved && s_scene_count >= 355 && m_draws_this_frame >= 50) {
+            std::cout << std::dec << "[GPU] 3D Title capture trigger: scene=" << s_scene_count
+                      << " draws_in_frame=" << m_draws_this_frame << "\n";
+            m_pending_captures.push_back("captures/04_3d_title.bmp");
+            m_cap_3d_title_saved = true;
+        }
+        if (!m_cap_menu_nav_saved && s_scene_count == 400) {
+            std::cout << std::dec << "[GPU] Menu Nav capture trigger: scene=" << s_scene_count
+                      << " draws_in_frame=" << m_draws_this_frame << "\n";
+            m_pending_captures.push_back("captures/05_menu_nav.bmp");
+            m_cap_menu_nav_saved = true;
+        }
+        if (!m_cap_later_saved && s_scene_count == 350) {
+            m_pending_captures.push_back("captures/04_later.bmp");
+            m_cap_later_saved = true;
+        }
+        if (!m_cap_main_menu_saved && s_scene_count == 600) {
+            std::cout << std::dec << "[GPU] Main Menu capture trigger: scene=" << s_scene_count
+                      << " draws_in_frame=" << m_draws_this_frame << "\n";
+            m_pending_captures.push_back("captures/06_main_menu.bmp");
+            m_cap_main_menu_saved = true;
+        }
+        if (!m_cap_gameplay_saved && s_scene_count >= 715 && m_draws_this_frame >= 100) {
+            std::cout << std::dec << "[GPU] 3D Scene capture trigger: scene=" << s_scene_count
+                      << " draws_in_frame=" << m_draws_this_frame << "\n";
+            m_pending_captures.push_back("captures/07_gameplay.bmp");
+            m_cap_gameplay_saved = true;
+        }
+        if (s_scene_count == 770) m_pending_captures.push_back("captures/08_hub_scrolled.bmp");
+        if (s_scene_count == 1000) m_pending_captures.push_back("captures/09_story_adv.bmp");
+        if (s_scene_count == 1250) m_pending_captures.push_back("captures/10_story_stage.bmp");
+        if (s_scene_count == 1420) m_pending_captures.push_back("captures/11_combat_3d.bmp");
     }
 
     m_draws_this_frame = 0;
     m_drew_real_tex_this_frame = false;
-
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_stat_time).count();
-    if (elapsed_ms >= 1000) {
-        uint64_t df = m_frame_count - m_last_stat_frame;
-        m_current_fps = static_cast<uint32_t>((df * 1000 + elapsed_ms / 2) / elapsed_ms);
-        m_last_stat_frame = m_frame_count;
-        int dw = static_cast<int>(m_win_width), dh = static_cast<int>(m_win_height);
-        if (m_window) SDL_GL_GetDrawableSize(m_window, &dw, &dh);
-        uint32_t cur_cap = m_fps_limit.load(std::memory_order_acquire);
-        std::string cap_str = (cur_cap == 0) ? "Illimité" : (std::to_string(cur_cap) + " FPS");
-        std::string title = "Senran Kagura: Estival Versus — " + std::to_string(m_current_fps) + " FPS (" + cap_str + ") | " +
-                            std::to_string(dw) + "x" + std::to_string(dh) + " | F11: Plein écran | F5: FPS";
-        {
-            std::lock_guard<std::mutex> tlk(m_title_mtx);
-            m_pending_title = std::move(title);
-        }
-        std::cout << std::dec << "[GPU] frame=" << m_frame_count
-                  << " fps=" << m_current_fps
-                  << " draws=" << m_draw_count
-                  << " verts=" << m_vert_count
-                  << " textures=" << m_textures.size()
-                  << " shaders=" << (m_vprogs.size() + m_fprogs.size())
-                  << " fbos=" << m_fbos.size() << "\n";
-        m_last_stat_time = now;
-    }
 }
 
 void GPURenderer::swap_buffers() {
@@ -2896,6 +2903,32 @@ void GPURenderer::swap_buffers() {
         m_drew_to_default_fb = false;
         g_cleared_fbos_this_frame.clear();
         SDL_GL_SwapWindow(m_window);
+
+        // Count real presented frames (not per-FBO end_scene passes) for accurate FPS reporting
+        m_frame_count++;
+        auto now = std::chrono::steady_clock::now();
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_stat_time).count();
+        if (elapsed_ms >= 1000) {
+            uint64_t df = m_frame_count - m_last_stat_frame;
+            m_current_fps = static_cast<uint32_t>((df * 1000 + elapsed_ms / 2) / elapsed_ms);
+            m_last_stat_frame = m_frame_count;
+            uint32_t cur_cap = m_fps_limit.load(std::memory_order_acquire);
+            std::string cap_str = (cur_cap == 0) ? "Illimité" : (std::to_string(cur_cap) + " FPS");
+            std::string title = "Senran Kagura: Estival Versus — " + std::to_string(m_current_fps) + " FPS (" + cap_str + ") | " +
+                                std::to_string(dw) + "x" + std::to_string(dh) + " | F11: Plein écran | F5: FPS";
+            {
+                std::lock_guard<std::mutex> tlk(m_title_mtx);
+                m_pending_title = std::move(title);
+            }
+            std::cout << std::dec << "[GPU] frame=" << m_frame_count
+                      << " fps=" << m_current_fps
+                      << " draws=" << m_draw_count
+                      << " verts=" << m_vert_count
+                      << " textures=" << m_textures.size()
+                      << " shaders=" << (m_vprogs.size() + m_fprogs.size())
+                      << " fbos=" << m_fbos.size() << "\n";
+            m_last_stat_time = now;
+        }
     }
 
     // Hybrid sleep + spin software frame pacer for smooth, stutter-free frame times
