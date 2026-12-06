@@ -62,57 +62,63 @@ public:
     bool commit(uint32_t guest_addr, size_t size, MemoryProt prot = MemoryProt::ReadWrite);
     bool uncommit(uint32_t guest_addr, size_t size);
 
-    inline uint8_t* get_base() const { return m_base_addr; }
+#if defined(__GNUC__) || defined(__clang__)
+#define PAL_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define PAL_ALWAYS_INLINE inline
+#endif
 
-    inline bool is_invalid_range(uint32_t guest_addr, size_t size) const {
+    PAL_ALWAYS_INLINE uint8_t* get_base() const { return m_base_addr; }
+
+    PAL_ALWAYS_INLINE bool is_invalid_range(uint32_t guest_addr, size_t size) const {
         return !m_base_addr || guest_addr < 0x1000 ||
                (static_cast<uint64_t>(guest_addr) + size) > m_arena_size;
     }
 
     // Accessors avec gestion propre des accès non alignés (sans UB)
-    inline uint8_t read8(uint32_t guest_addr) const {
-        if (is_invalid_range(guest_addr, 1)) return 0;
+    PAL_ALWAYS_INLINE uint8_t read8(uint32_t guest_addr) const {
+        if (__builtin_expect(is_invalid_range(guest_addr, 1), 0)) return 0;
         return m_base_addr[guest_addr];
     }
 
-    inline uint16_t read16(uint32_t guest_addr) const {
-        if (is_invalid_range(guest_addr, 2)) return 0;
+    PAL_ALWAYS_INLINE uint16_t read16(uint32_t guest_addr) const {
+        if (__builtin_expect(is_invalid_range(guest_addr, 2), 0)) return 0;
         uint16_t val;
         std::memcpy(&val, m_base_addr + guest_addr, 2);
         return val;
     }
 
-    inline uint32_t read32(uint32_t guest_addr) const {
-        if (is_invalid_range(guest_addr, 4)) return 0;
+    PAL_ALWAYS_INLINE uint32_t read32(uint32_t guest_addr) const {
+        if (__builtin_expect(is_invalid_range(guest_addr, 4), 0)) return 0;
         uint32_t val;
         std::memcpy(&val, m_base_addr + guest_addr, 4);
         return val;
     }
 
-    inline uint64_t read64(uint32_t guest_addr) const {
-        if (is_invalid_range(guest_addr, 8)) return 0;
+    PAL_ALWAYS_INLINE uint64_t read64(uint32_t guest_addr) const {
+        if (__builtin_expect(is_invalid_range(guest_addr, 8), 0)) return 0;
         uint64_t val;
         std::memcpy(&val, m_base_addr + guest_addr, 8);
         return val;
     }
 
-    inline void write8(uint32_t guest_addr, uint8_t val) {
-        if (is_invalid_range(guest_addr, 1)) return;
+    PAL_ALWAYS_INLINE void write8(uint32_t guest_addr, uint8_t val) {
+        if (__builtin_expect(is_invalid_range(guest_addr, 1), 0)) return;
         m_base_addr[guest_addr] = val;
     }
 
-    inline void write16(uint32_t guest_addr, uint16_t val) {
-        if (is_invalid_range(guest_addr, 2)) return;
+    PAL_ALWAYS_INLINE void write16(uint32_t guest_addr, uint16_t val) {
+        if (__builtin_expect(is_invalid_range(guest_addr, 2), 0)) return;
         std::memcpy(m_base_addr + guest_addr, &val, 2);
     }
 
-    inline void write32(uint32_t guest_addr, uint32_t val) {
-        if (is_invalid_range(guest_addr, 4)) return;
+    PAL_ALWAYS_INLINE void write32(uint32_t guest_addr, uint32_t val) {
+        if (__builtin_expect(is_invalid_range(guest_addr, 4), 0)) return;
         std::memcpy(m_base_addr + guest_addr, &val, 4);
     }
 
-    inline void write64(uint32_t guest_addr, uint64_t val) {
-        if (is_invalid_range(guest_addr, 8)) return;
+    PAL_ALWAYS_INLINE void write64(uint32_t guest_addr, uint64_t val) {
+        if (__builtin_expect(is_invalid_range(guest_addr, 8), 0)) return;
         std::memcpy(m_base_addr + guest_addr, &val, 8);
     }
 

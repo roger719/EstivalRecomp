@@ -55,6 +55,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/dispatch_table.cpp")
 
     set_source_files_properties(
         ${RECOMP_CHUNKS}
+        PROPERTIES COMPILE_FLAGS "-Og -g0 -fno-var-tracking -fno-var-tracking-assignments --param ggc-min-expand=20 --param ggc-min-heapsize=32768"
+    )
+    set_source_files_properties(
         generated/dispatch_table.cpp
         PROPERTIES COMPILE_FLAGS "-O0 -g0 -fno-var-tracking -fno-var-tracking-assignments --param ggc-min-expand=20 --param ggc-min-heapsize=32768"
     )
