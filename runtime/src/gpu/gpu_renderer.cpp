@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <unordered_set>
 #include <thread>
+#include <set>
 
 namespace {
 static std::thread::id g_gl_owner_thread{};
@@ -438,7 +439,7 @@ void GPURenderer::init_default_shaders() {
         return prog;
     };
 
-    // 1. 2D/UI, Fonts, Logos & FBO Blit Program
+    // 1. 2D/UI, Fonts, Logos, 3D VFX/Particles & FBO Blit Program
     const char* vs_2d = R"(
         #version 330 core
         layout(location = 0) in vec4 aPos;
@@ -447,7 +448,9 @@ void GPURenderer::init_default_shaders() {
         layout(location = 3) in vec3 aNormal;
         layout(location = 4) in vec4 aBlendWeight;
         layout(location = 5) in vec4 aBlendIndices;
+        layout(location = 6) in vec2 aTexCoord1;
         out vec2 FragTexCoord;
+        out vec2 FragMaskTexCoord;
         out vec4 FragColor;
         uniform int uScreenSpace;
         uniform int uFlipY;
@@ -468,21 +471,34 @@ void GPURenderer::init_default_shaders() {
             }
             gl_Position = outPos;
             FragTexCoord = aTexCoord;
+            FragMaskTexCoord = aTexCoord1;
             FragColor = aColor;
         }
     )";
     const char* fs_2d = R"(
         #version 330 core
         in vec2 FragTexCoord;
+        in vec2 FragMaskTexCoord;
         in vec4 FragColor;
         out vec4 FragColorOut;
         uniform sampler2D uTexture;
         uniform int uHasTexture;
+        uniform sampler2D uMaskTexture;
+        uniform int uHasMaskTexture;
+        uniform int uPremulAlpha;
         uniform vec4 uMatColor;
         void main() {
             vec4 col = FragColor * uMatColor;
             if (uHasTexture != 0) {
                 col *= texture(uTexture, FragTexCoord);
+            }
+            if (uHasMaskTexture != 0) {
+                vec4 mtex = texture(uMaskTexture, clamp(FragMaskTexCoord, vec2(0.002), vec2(0.998)));
+                float maskA = min(mtex.a, max(mtex.r, max(mtex.g, mtex.b)));
+                col.a *= maskA;
+            }
+            if (uPremulAlpha != 0) {
+                col.rgb *= col.a;
             }
             FragColorOut = col;
         }
@@ -584,7 +600,9 @@ void GPURenderer::init_default_shaders() {
         layout(location = 3) in vec3 aNormal;
         layout(location = 4) in vec4 aBlendWeight;
         layout(location = 5) in vec4 aBlendIndices;
+        layout(location = 6) in vec2 aTexCoord1;
         out vec2 FragTexCoord;
+        out vec2 FragMaskTexCoord;
         out vec4 FragColor;
         out vec3 FragWorldNormal;
         out vec3 FragWorldPos;
@@ -616,6 +634,7 @@ void GPURenderer::init_default_shaders() {
             if (uFlipY != 0) outPos.y = -outPos.y;
             gl_Position = outPos;
             FragTexCoord = aTexCoord;
+            FragMaskTexCoord = aTexCoord1;
             FragColor = aColor;
             FragWorldPos = (uModel * localPos).xyz;
             FragWorldNormal = normalize(mat3(uModel) * localNorm);
@@ -624,12 +643,16 @@ void GPURenderer::init_default_shaders() {
     const char* fs_cel = R"(
         #version 330 core
         in vec2 FragTexCoord;
+        in vec2 FragMaskTexCoord;
         in vec4 FragColor;
         in vec3 FragWorldNormal;
         in vec3 FragWorldPos;
         out vec4 FragColorOut;
         uniform sampler2D uTexture;
         uniform int uHasTexture;
+        uniform sampler2D uMaskTexture;
+        uniform int uHasMaskTexture;
+        uniform int uPremulAlpha;
         uniform int uUseLighting;
         uniform int uAlphaTest;
         uniform int uIgnoreVertColor;
@@ -653,6 +676,11 @@ void GPURenderer::init_default_shaders() {
             if (uHasTexture != 0) {
                 col *= texture(uTexture, FragTexCoord);
             }
+            if (uHasMaskTexture != 0) {
+                vec4 mtex = texture(uMaskTexture, clamp(FragMaskTexCoord, vec2(0.002), vec2(0.998)));
+                float maskA = min(mtex.a, max(mtex.r, max(mtex.g, mtex.b)));
+                col.a *= maskA;
+            }
             col.rgb += uColorAdd;
             if (uAlphaTest != 0 && col.a < 0.02) discard;
 
@@ -665,6 +693,9 @@ void GPURenderer::init_default_shaders() {
                 vec3 celLight = mix(vec3(0.75, 0.71, 0.79), vec3(1.04, 1.02, 1.00), band);
                 float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * smoothstep(-0.2, 0.4, ndl);
                 col.rgb = col.rgb * celLight + col.rgb * (0.16 * rim);
+            }
+            if (uPremulAlpha != 0) {
+                col.rgb *= col.a;
             }
             FragColorOut = col;
         }
@@ -681,8 +712,11 @@ void GPURenderer::init_default_shaders() {
         m_def_loc.uRemapDepth  = glGetUniformLocation(m_default_shader_program, "uRemapDepth");
         m_def_loc.uFlipY       = glGetUniformLocation(m_default_shader_program, "uFlipY");
         m_def_loc.uMatColor    = glGetUniformLocation(m_default_shader_program, "uMatColor");
-        m_def_loc.uTexture     = glGetUniformLocation(m_default_shader_program, "uTexture");
-        m_def_loc.uHasTexture  = glGetUniformLocation(m_default_shader_program, "uHasTexture");
+        m_def_loc.uTexture        = glGetUniformLocation(m_default_shader_program, "uTexture");
+        m_def_loc.uHasTexture     = glGetUniformLocation(m_default_shader_program, "uHasTexture");
+        m_def_loc.uMaskTexture    = glGetUniformLocation(m_default_shader_program, "uMaskTexture");
+        m_def_loc.uHasMaskTexture = glGetUniformLocation(m_default_shader_program, "uHasMaskTexture");
+        m_def_loc.uPremulAlpha    = glGetUniformLocation(m_default_shader_program, "uPremulAlpha");
     }
     if (m_stage_shader_program) {
         m_stage_loc.uWVP         = glGetUniformLocation(m_stage_shader_program, "uWVP");
@@ -720,6 +754,9 @@ void GPURenderer::init_default_shaders() {
         m_cel_loc.uMatColor        = glGetUniformLocation(m_cel_shader_program, "uMatColor");
         m_cel_loc.uTexture         = glGetUniformLocation(m_cel_shader_program, "uTexture");
         m_cel_loc.uHasTexture      = glGetUniformLocation(m_cel_shader_program, "uHasTexture");
+        m_cel_loc.uMaskTexture     = glGetUniformLocation(m_cel_shader_program, "uMaskTexture");
+        m_cel_loc.uHasMaskTexture  = glGetUniformLocation(m_cel_shader_program, "uHasMaskTexture");
+        m_cel_loc.uPremulAlpha     = glGetUniformLocation(m_cel_shader_program, "uPremulAlpha");
     }
 
     glGenVertexArrays(1, &m_default_vao);
@@ -900,9 +937,12 @@ static std::vector<GxpParamInfo> parse_gxp_params(const uint8_t* mem_base, uint3
             std::string lname = info.name;
             for (char& c : lname) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             if (info.category == 2 && info.res_index < 16) {
-                info.role = (lname.find("shadow") != std::string::npos)
-                                ? GxpParamRole::ShadowSampler
-                                : GxpParamRole::PrimarySampler;
+                if (lname.find("shadow") != std::string::npos)
+                    info.role = GxpParamRole::ShadowSampler;
+                else if (lname.find("mask") != std::string::npos)
+                    info.role = GxpParamRole::MaskSampler;
+                else
+                    info.role = GxpParamRole::PrimarySampler;
             } else if (info.category == 1) {
                 if (info.comp_count == 4 && info.array_size >= 16 &&
                     (lname == "m_matrix" || lname.find("bone") != std::string::npos || lname.find("skin") != std::string::npos)) {
@@ -962,6 +1002,23 @@ void GPURenderer::register_fragment_program(uint32_t prog_va, uint32_t gxp_va, u
             std::memcpy(&pflags, mem_base + gxp_va + 0x14, 4);
             // SCE_GXM_PROGRAM_FLAG_NATIVECOLOR_USED (bit 6): programmable blending in USSE
             uses_native_color = (pflags & 0x40u) != 0;
+        }
+    }
+    static const bool s_dump_vfx = (std::getenv("SK_DUMP_VFX") != nullptr && std::string(std::getenv("SK_DUMP_VFX")) == "1");
+    if (s_dump_vfx) {
+        static std::set<std::string> s_seen_fp;
+        std::string sig = "b=0x";
+        char hb[16];
+        std::snprintf(hb, sizeof(hb), "%08x", blend_info);
+        sig += hb;
+        sig += uses_native_color ? " nat=1" : " nat=0";
+        for (const auto& p : params) {
+            if (p.category == 1 || p.category == 2) {
+                sig += (p.category == 2 ? " S:" : " U:") + p.name + "(" + std::to_string(p.res_index) + ")";
+            }
+        }
+        if (s_seen_fp.insert(sig).second) {
+            std::cout << "[VFX-FP] " << sig << "\n";
         }
     }
     m_fprogs[prog_va] = GxmFragmentProgramState{prog_va, gxp_va, blend_info, uses_native_color, std::move(params)};
@@ -1500,6 +1557,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         float norm[3];
         float bweight[4];
         float bindices[4];
+        float uv2[2];
     };
     static std::vector<uint32_t> indices;
     static std::vector<OutVert> verts;
@@ -1766,6 +1824,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                                     uint8_t sem = pi->semantic;
                                     if (sem == 11) kind = 1;
                                     else if (sem == 14 && pi->semantic_idx == 0) kind = 2;
+                                    else if (sem == 14 && pi->semantic_idx == 1) kind = 7;
                                     else if (sem == 6 || sem == 7) kind = 3;
                                     else if (sem == 9) kind = 4;
                                     else if (sem == 5) kind = 5;
@@ -1788,11 +1847,16 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 attr_idx++;
             }
         }
+        bool has_uv2 = false;
+        for (int pi = 0; pi < plan_count; ++pi) {
+            if (plans[pi].kind == 7) { has_uv2 = true; break; }
+        }
         for (uint32_t li = 0; li < vert_count; ++li) {
             uint32_t vi = min_idx + li;
             OutVert& ov = verts[li];
             ov.pos[0] = 0; ov.pos[1] = 0; ov.pos[2] = 0; ov.pos[3] = 1;
             ov.uv[0] = 0; ov.uv[1] = 0;
+            ov.uv2[0] = 0; ov.uv2[1] = 0;
             ov.col[0] = 1; ov.col[1] = 1; ov.col[2] = 1; ov.col[3] = 1;
             ov.norm[0] = 0; ov.norm[1] = 1; ov.norm[2] = 0;
             ov.bweight[0] = 1; ov.bweight[1] = 0; ov.bweight[2] = 0; ov.bweight[3] = 0;
@@ -1814,7 +1878,12 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                     case 4: ov.norm[0] = val[0]; ov.norm[1] = val[1]; ov.norm[2] = val[2]; break;
                     case 5: std::memcpy(ov.bweight, val, 16); break;
                     case 6: std::memcpy(ov.bindices, val, 16); break;
+                    case 7: ov.uv2[0] = val[0]; ov.uv2[1] = val[1]; break;
                 }
+            }
+            if (!has_uv2) {
+                ov.uv2[0] = ov.uv[0];
+                ov.uv2[1] = ov.uv[1];
             }
             if (should_dump && li < 4) {
                 std::cout << "  vert[" << li << "] pos=(" << ov.pos[0] << "," << ov.pos[1] << "," << ov.pos[2] << "," << ov.pos[3]
@@ -2069,15 +2138,18 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         }
     }
 
-    // Determine primary & shadow sampler units and material/fog/shadow colors from pre-classified fragment reflection
+    // Determine primary, mask & shadow sampler units and material/fog/shadow colors from pre-classified fragment reflection
     uint32_t tex_unit = 0;
     int shadow_tex_unit = -1;
+    int mask_tex_unit = -1;
     bool has_fog_col = false;
     if (fp_it != m_fprogs.end()) {
         bool found_sampler = false;
         for (const auto& p : fp_it->second.params) {
             if (p.role == GxpParamRole::ShadowSampler) {
                 shadow_tex_unit = static_cast<int>(p.res_index);
+            } else if (p.role == GxpParamRole::MaskSampler) {
+                mask_tex_unit = static_cast<int>(p.res_index);
             } else if (p.role == GxpParamRole::PrimarySampler && !found_sampler) {
                 tex_unit = p.res_index;
                 found_sampler = true;
@@ -2140,6 +2212,15 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     glUseProgram(active_prog);
 
     const GLint flip_y = (m_active_fbo_va != 0) ? 1 : 0;
+    // Detect Screen/Modulate blend modes (e.g. b=0x8457110f: ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_ALPHA)
+    // where Vita shaders output alpha-premultiplied RGB so transparent quad edges contribute zero color.
+    uint32_t fp_binfo = (fp_it != m_fprogs.end()) ? fp_it->second.blend_info : 0;
+    uint32_t fp_cfunc = (fp_binfo >> 8) & 0xFu;
+    uint32_t fp_csrc  = (fp_binfo >> 16) & 0xFu;
+    GLint premul_alpha = (!is_fbo_blit && fp_cfunc != 0 && (fp_csrc == 7u || fp_csrc == 6u)) ? 1 : 0;
+    GLuint mask_gl = (!is_fbo_blit && mask_tex_unit >= 0 && mask_tex_unit < 16 && m_current_ftextures[mask_tex_unit] != 0)
+                         ? ensure_texture_uploaded(m_current_ftextures[mask_tex_unit], mem_base)
+                         : 0;
     GLint loc_tex = -1, loc_has_tex = -1;
     if (active_prog == m_default_shader_program) {
         if (use_wvp) glUniformMatrix4fv(m_def_loc.uWVP, 1, GL_FALSE, wvp_mat);
@@ -2149,6 +2230,15 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glUniform1i(m_def_loc.uRemapDepth, (!is_screen_space && use_wvp && !is_ortho_ui) ? 1 : 0);
         glUniform1i(m_def_loc.uFlipY, flip_y);
         glUniform4fv(m_def_loc.uMatColor, 1, mat_col);
+        glUniform1i(m_def_loc.uPremulAlpha, premul_alpha);
+        if (mask_gl != 0) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, mask_gl);
+            glUniform1i(m_def_loc.uMaskTexture, 2);
+            glUniform1i(m_def_loc.uHasMaskTexture, 1);
+        } else {
+            glUniform1i(m_def_loc.uHasMaskTexture, 0);
+        }
         loc_tex = m_def_loc.uTexture;
         loc_has_tex = m_def_loc.uHasTexture;
     } else if (active_prog == m_stage_shader_program) {
@@ -2198,6 +2288,15 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glUniform1i(m_cel_loc.uAlphaTest, (!is_ortho_ui && m_depth_write) ? 1 : 0);
         glUniform1i(m_cel_loc.uFlipY, flip_y);
         glUniform4fv(m_cel_loc.uMatColor, 1, mat_col);
+        glUniform1i(m_cel_loc.uPremulAlpha, premul_alpha);
+        if (mask_gl != 0) {
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, mask_gl);
+            glUniform1i(m_cel_loc.uMaskTexture, 2);
+            glUniform1i(m_cel_loc.uHasMaskTexture, 1);
+        } else {
+            glUniform1i(m_cel_loc.uHasMaskTexture, 0);
+        }
         loc_tex = m_cel_loc.uTexture;
         loc_has_tex = m_cel_loc.uHasTexture;
     }
@@ -2230,7 +2329,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     size_t draw_ebo_off = 0;
     if (cached_vao != 0) {
         glBindVertexArray(cached_vao);
-    } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && !is_ortho_ui && !has_vs_mparam && (has_normal || has_skin) && !has_uv_xform) {
+    } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && !is_ortho_ui && !has_vs_mparam && mask_tex_unit < 0 && (has_normal || has_skin) && !has_uv_xform) {
         // Evict stale entries if cache grows above 2048 meshes (throttled to once every 60 frames)
         static uint64_t s_last_mesh_evict_frame = 0;
         if (m_mesh_cache.size() >= 2048 && m_frame_count >= s_last_mesh_evict_frame + 60) {
@@ -2277,6 +2376,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glEnableVertexAttribArray(4);
         glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, bindices));
         glEnableVertexAttribArray(5);
+        glVertexAttribPointer(6, 2, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, uv2));
+        glEnableVertexAttribArray(6);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry.ebo);
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * sizeof(uint32_t)), indices.data(), GL_STATIC_DRAW);
         cached_vao = entry.vao;
@@ -2326,6 +2427,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
             glEnableVertexAttribArray(4);
             glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, bindices));
             glEnableVertexAttribArray(5);
+            glVertexAttribPointer(6, 2, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, uv2));
+            glEnableVertexAttribArray(6);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_default_ebo);
             s_vao_init = true;
         }
@@ -2814,14 +2917,32 @@ void GPURenderer::end_scene() {
 }
 
 void GPURenderer::swap_buffers() {
-    uint32_t fps_cap = 60;
-    bool use_vsync = true;
+    uint32_t fps_cap = m_fps_limit.load(std::memory_order_acquire);
+    bool use_vsync = m_vsync.load(std::memory_order_acquire);
+
+    // Pre-swap hybrid sleep + spin software frame pacer for unlocked-engine caps (e.g. 120 FPS).
+    // (30 FPS and non-VSync 60 FPS are already paced pre-swap in sceDisplayWaitSetFrameBufMulti.)
+    if (fps_cap > 0 && fps_cap != 30 && !(fps_cap == 60)) {
+        auto frame_dur = std::chrono::microseconds(1000000 / fps_cap);
+        m_next_frame_time += frame_dur;
+        auto now = std::chrono::steady_clock::now();
+        if (m_next_frame_time > now) {
+            auto sleep_margin = std::chrono::microseconds(1500);
+            if (m_next_frame_time - now > sleep_margin) {
+                std::this_thread::sleep_until(m_next_frame_time - sleep_margin);
+            }
+            while (std::chrono::steady_clock::now() < m_next_frame_time) {
+                std::this_thread::yield();
+            }
+        } else if (now - m_next_frame_time > frame_dur * 2) {
+            m_next_frame_time = now;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_initialized || !m_window) return;
         ScopedGLContext gl_guard(m_window, m_gl_context);
-        fps_cap = m_fps_limit.load(std::memory_order_acquire);
-        use_vsync = m_vsync.load(std::memory_order_acquire);
         if (m_swap_interval_dirty.exchange(false, std::memory_order_acq_rel)) {
             if (fps_cap == 60 && use_vsync) {
                 if (SDL_GL_SetSwapInterval(-1) != 0) SDL_GL_SetSwapInterval(1);
@@ -2896,24 +3017,6 @@ void GPURenderer::swap_buffers() {
                       << " shaders=" << (m_vprogs.size() + m_fprogs.size())
                       << " fbos=" << m_fbos.size() << "\n";
             m_last_stat_time = now;
-        }
-    }
-
-    // Hybrid sleep + spin software frame pacer for smooth, stutter-free frame times
-    if (fps_cap > 0 && !(fps_cap == 60 && use_vsync)) {
-        auto frame_dur = std::chrono::microseconds(1000000 / fps_cap);
-        m_next_frame_time += frame_dur;
-        auto now = std::chrono::steady_clock::now();
-        if (m_next_frame_time > now) {
-            auto sleep_margin = std::chrono::microseconds(1500);
-            if (m_next_frame_time - now > sleep_margin) {
-                std::this_thread::sleep_until(m_next_frame_time - sleep_margin);
-            }
-            while (std::chrono::steady_clock::now() < m_next_frame_time) {
-                std::this_thread::yield();
-            }
-        } else if (now - m_next_frame_time > frame_dur * 2) {
-            m_next_frame_time = now;
         }
     }
 }

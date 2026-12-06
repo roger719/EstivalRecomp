@@ -71,6 +71,7 @@ enum class GxpParamRole : uint8_t {
     UvOffset,
     UvScale,
     ShadowSampler,
+    MaskSampler,
     PrimarySampler,
     ShadowColor,
     FogColor,
@@ -175,6 +176,7 @@ private:
 
     struct DefaultLocs {
         GLint uWVP = -1, uScreenSpace = -1, uUseWVP = -1, uRemapDepth = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
+        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1;
     } m_def_loc;
     struct StageLocs {
         GLint uWVP = -1, uModel = -1, uShadowMat = -1, uShadowMap = -1, uUseShadow = -1, uShadowColor = -1;
@@ -185,6 +187,7 @@ private:
         GLint uWVP = -1, uModel = -1, uUseSkin = -1, uRemapDepth = -1, uOutlineWidth = -1, uBones = -1;
         GLint uUseLighting = -1, uIgnoreVertColor = -1, uIsOutline = -1, uColorAdd = -1, uEyePos = -1;
         GLint uLightDir = -1, uAlphaTest = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
+        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1;
     } m_cel_loc;
 
     GLuint m_default_vao = 0;
@@ -259,6 +262,8 @@ public:
     void set_fps_limit(uint32_t fps_limit);
     void set_vsync(bool vsync);
     void set_resolution(uint32_t width, uint32_t height);
+    uint32_t get_fps_limit() const { return m_fps_limit.load(std::memory_order_acquire); }
+    bool get_vsync() const { return m_vsync.load(std::memory_order_acquire); }
 
     void pump_events();
     void poll_ctrl_state(GxmCtrlState& out);

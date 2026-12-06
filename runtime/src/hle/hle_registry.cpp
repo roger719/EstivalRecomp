@@ -2812,6 +2812,19 @@ static uint32_t g_display_queue_cb_size = 0;
         }
 
         if (g_display_queue_cb != 0) {
+            // Sync the game engine's internal FPS mode (0x81b609d8: 1=30fps, 0=60fps, 4=unlocked)
+            // with the user's configured FPS limit & VSync setting (F1 menu / F5 / sk_config.json).
+            {
+                uint32_t fps_cap = GPURenderer::instance().get_fps_limit();
+                bool vsync_on = GPURenderer::instance().get_vsync();
+                uint32_t engine_mode = 4u; // Unlocked (paced by GPURenderer or VSync)
+                if (fps_cap == 30) {
+                    engine_mode = 1u;      // Native 30 FPS (vcount=2 in sceDisplayWaitSetFrameBufMulti)
+                } else if (fps_cap == 60 && !vsync_on) {
+                    engine_mode = 0u;      // Native 60 FPS (vcount=1 in sceDisplayWaitSetFrameBufMulti)
+                }
+                mem.write32(0x81b609d8, engine_mode);
+            }
             uint32_t guest_cb_data = cb_data;
             if (g_display_queue_cb_size > 0 && cb_data != 0) {
                 static uint32_t s_cb_buf = 0;
