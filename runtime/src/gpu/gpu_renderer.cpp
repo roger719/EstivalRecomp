@@ -55,7 +55,7 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
             }
         }
     }
-    std::cout << "[Controls] Menu en jeu: F1 ou Manette [L+R+Start / L3+R3 / Home] | Plein écran: F11 | FPS: F5\n";
+    std::cout << "[Controls] Menu paramètres: Bouton [-] (Back/Select) ou F1 / Home | Plein écran: F11 | FPS: F5\n";
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
@@ -68,7 +68,7 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
     if (m_fullscreen) win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
     m_window = SDL_CreateWindow(
-        "Senran Kagura: Estival Versus [F1 / L+R+Start: Menu | F11: Plein écran]",
+        "Senran Kagura: Estival Versus [F1 / Bouton -: Paramètres | F11: Plein écran]",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         width, height,
         win_flags
@@ -98,31 +98,47 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     init_default_shaders();
+    init_aa_shaders();
     m_overlay.init_gl();
     OverlaySettings init_cfg = OverlayMenu::load_config_file("sk_config.json");
-    m_overlay.set_settings(OverlaySettings{m_render_scale.load(), m_win_width, m_win_height, m_fullscreen, m_fps_limit.load(), m_vsync.load(), init_cfg.show_fps});
+    init_cfg.render_scale = m_render_scale.load();
+    init_cfg.win_width = m_win_width;
+    init_cfg.win_height = m_win_height;
+    init_cfg.fullscreen = m_fullscreen;
+    init_cfg.fps_limit = m_fps_limit.load();
+    init_cfg.vsync = m_vsync.load();
+    init_cfg.aa_mode = std::min(init_cfg.aa_mode, 3u);
+    m_aa_mode.store(init_cfg.aa_mode, std::memory_order_release);
+    m_overlay.set_settings(init_cfg);
     m_overlay.set_callbacks(OverlayCallbacks{
         [this](float sc) { set_render_scale(sc); },
         [this](uint32_t w, uint32_t h) { set_resolution(w, h); },
         [this](bool fs) { set_fullscreen(fs); },
         [this](uint32_t fps) { set_fps_limit(fps); },
         [this](bool vs) { set_vsync(vs); },
+        [this](uint32_t aa) { set_aa_mode(aa); },
     });
 
     SDL_GL_MakeCurrent(m_window, nullptr);
     g_gl_owner_thread = {};
     m_last_stat_time = std::chrono::steady_clock::now();
     m_initialized = true;
+    static const char* kAaNames[] = {"Off", "FXAA", "SMAA", "MSAA 4x"};
     std::cout << "[GPURenderer] Rendu OpenGL 4.5 initialisé (" << width << "x" << height
               << ", interne " << static_cast<int>(960 * m_render_scale.load() + 0.5f) << "x"
               << static_cast<int>(544 * m_render_scale.load() + 0.5f)
               << ", " << (m_fullscreen ? "Plein écran" : "Fenêtré")
+              << ", AA=" << kAaNames[std::min(m_aa_mode.load(), 3u)]
               << ", FPS=" << (m_fps_limit.load() == 0 ? std::string("Illimité") : std::to_string(m_fps_limit.load())) << ").\n";
     return true;
 }
 
 void GPURenderer::set_render_scale(float scale) {
     m_render_scale.store(std::clamp(scale, 1.0f, 4.0f), std::memory_order_release);
+}
+
+void GPURenderer::set_aa_mode(uint32_t mode) {
+    m_aa_mode.store(std::min(mode, 3u), std::memory_order_release);
 }
 
 void GPURenderer::set_vsync(bool vsync) {
@@ -157,6 +173,7 @@ void GPURenderer::shutdown() {
 
     if (m_window && m_gl_context) {
         SDL_GL_MakeCurrent(m_window, m_gl_context);
+        m_overlay.shutdown_gl();
         for (auto& [va, tex] : m_textures) {
             if (tex.gl_tex_id != 0) glDeleteTextures(1, &tex.gl_tex_id);
         }
@@ -165,11 +182,25 @@ void GPURenderer::shutdown() {
             if (fbo.color_tex != 0) glDeleteTextures(1, &fbo.color_tex);
             if (fbo.depth_rb != 0) glDeleteRenderbuffers(1, &fbo.depth_rb);
             if (fbo.fbo != 0) glDeleteFramebuffers(1, &fbo.fbo);
+            if (fbo.msaa_color_rb != 0) glDeleteRenderbuffers(1, &fbo.msaa_color_rb);
+            if (fbo.msaa_depth_rb != 0) glDeleteRenderbuffers(1, &fbo.msaa_depth_rb);
+            if (fbo.msaa_fbo != 0) glDeleteFramebuffers(1, &fbo.msaa_fbo);
         }
         m_fbos.clear();
         if (m_default_shader_program) { glDeleteProgram(m_default_shader_program); m_default_shader_program = 0; }
         if (m_stage_shader_program) { glDeleteProgram(m_stage_shader_program); m_stage_shader_program = 0; }
         if (m_cel_shader_program) { glDeleteProgram(m_cel_shader_program); m_cel_shader_program = 0; }
+        if (m_fxaa_prog) { glDeleteProgram(m_fxaa_prog); m_fxaa_prog = 0; }
+        if (m_smaa_edge_prog) { glDeleteProgram(m_smaa_edge_prog); m_smaa_edge_prog = 0; }
+        if (m_smaa_weight_prog) { glDeleteProgram(m_smaa_weight_prog); m_smaa_weight_prog = 0; }
+        if (m_smaa_blend_prog) { glDeleteProgram(m_smaa_blend_prog); m_smaa_blend_prog = 0; }
+        if (m_aa_quad_vao) { glDeleteVertexArrays(1, &m_aa_quad_vao); m_aa_quad_vao = 0; }
+        if (m_aa_edges_tex) { glDeleteTextures(1, &m_aa_edges_tex); m_aa_edges_tex = 0; }
+        if (m_aa_edges_fbo) { glDeleteFramebuffers(1, &m_aa_edges_fbo); m_aa_edges_fbo = 0; }
+        if (m_aa_weights_tex) { glDeleteTextures(1, &m_aa_weights_tex); m_aa_weights_tex = 0; }
+        if (m_aa_weights_fbo) { glDeleteFramebuffers(1, &m_aa_weights_fbo); m_aa_weights_fbo = 0; }
+        if (m_aa_src_tex) { glDeleteTextures(1, &m_aa_src_tex); m_aa_src_tex = 0; }
+        if (m_aa_src_fbo) { glDeleteFramebuffers(1, &m_aa_src_fbo); m_aa_src_fbo = 0; }
         if (m_default_vao) { glDeleteVertexArrays(1, &m_default_vao); m_default_vao = 0; }
         if (m_default_vbo) { glDeleteBuffers(1, &m_default_vbo); m_default_vbo = 0; }
         if (m_default_ebo) { glDeleteBuffers(1, &m_default_ebo); m_default_ebo = 0; }
@@ -220,8 +251,45 @@ void GPURenderer::pump_events() {
                 m_controller = nullptr;
                 std::cout << "[Controls] Manette déconnectée.\n";
             }
+        } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+            std::lock_guard<std::mutex> olk(m_overlay_mtx);
+            if (m_overlay.is_open() && m_window) {
+                int ww = 0, wh = 0, dw = 0, dh = 0;
+                SDL_GetWindowSize(m_window, &ww, &wh);
+                SDL_GL_GetDrawableSize(m_window, &dw, &dh);
+                if (dw <= 0) dw = ww > 0 ? ww : 1280;
+                if (dh <= 0) dh = wh > 0 ? wh : 720;
+                int mx = (ww > 0) ? (ev.button.x * dw / ww) : ev.button.x;
+                int my = (wh > 0) ? (ev.button.y * dh / wh) : ev.button.y;
+                m_overlay.handle_mouse_click(mx, my, dw, dh);
+            }
+        } else if (ev.type == SDL_TEXTINPUT) {
+            std::lock_guard<std::mutex> olk(m_overlay_mtx);
+            if (m_overlay.is_open() && m_overlay.is_renaming()) {
+                for (const char* p = ev.text.text; *p != '\0'; ++p) {
+                    m_overlay.handle_text_char(*p);
+                }
+            }
         } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
             bool pressed = (ev.type == SDL_KEYDOWN);
+            bool renaming_now = false;
+            {
+                std::lock_guard<std::mutex> olk(m_overlay_mtx);
+                renaming_now = m_overlay.is_open() && m_overlay.is_renaming();
+                if (renaming_now && pressed) {
+                    if (ev.key.keysym.scancode == SDL_SCANCODE_BACKSPACE) {
+                        m_overlay.handle_text_backspace();
+                    } else if (ev.key.keysym.scancode == SDL_SCANCODE_RETURN ||
+                               ev.key.keysym.scancode == SDL_SCANCODE_KP_ENTER) {
+                        m_overlay.handle_text_commit(true);
+                    } else if (ev.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+                        m_overlay.handle_text_commit(false);
+                    }
+                }
+            }
+            if (renaming_now) {
+                continue;
+            }
             auto set_btn = [&](uint32_t mask) {
                 if (pressed) m_kb_buttons |= mask;
                 else m_kb_buttons &= ~mask;
@@ -254,6 +322,8 @@ void GPURenderer::pump_events() {
                 case SDL_SCANCODE_U:         set_btn(0x00000100u); break; // L Trigger
                 case SDL_SCANCODE_E:
                 case SDL_SCANCODE_O:         set_btn(0x00000200u); break; // R Trigger
+                case SDL_SCANCODE_PAGEUP:    m_kb_tab_prev = pressed; break;
+                case SDL_SCANCODE_PAGEDOWN:  m_kb_tab_next = pressed; break;
                 case SDL_SCANCODE_RETURN:
                     if (pressed && !ev.key.repeat && (ev.key.keysym.mod & KMOD_ALT)) {
                         set_fullscreen(!m_fullscreen);
@@ -282,7 +352,13 @@ void GPURenderer::pump_events() {
                     }
                     break;
                 case SDL_SCANCODE_TAB:
-                case SDL_SCANCODE_ESCAPE:    set_btn(0x00000001u); break; // Select
+                    m_kb_tab_next = pressed;
+                    set_btn(0x00000001u); // Select (when menu closed)
+                    break;
+                case SDL_SCANCODE_ESCAPE:
+                    m_kb_escape = pressed;
+                    set_btn(0x00000001u); // Select
+                    break;
                 default: break;
             }
         }
@@ -327,7 +403,7 @@ void GPURenderer::pump_events() {
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  st.buttons |= 0x00000100u; // L
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) st.buttons |= 0x00000200u; // R
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_START))         st.buttons |= 0x00000008u; // Start
-        if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_BACK))          st.buttons |= 0x00000001u; // Select
+        // Note: SDL_CONTROLLER_BUTTON_BACK (Switch Minus / View / Share) is dedicated to toggling the settings menu
 
         auto axis_to_u8 = [](int16_t v) -> uint8_t {
             if (std::abs(v) < 6000) return 0x80;
@@ -344,14 +420,12 @@ void GPURenderer::pump_events() {
         if (kb_ry == 0 && cry != 0x80) st.ry = cry;
     }
 
-    // Gamepad shortcut to open/close in-game menu (Switch-ready: Guide/Home, L3+R3, or L+R+Start)
+    // Gamepad shortcut to open/close settings menu: Minus / Back button (or Guide/Home)
     bool menu_combo = false;
     if (m_controller) {
+        bool back  = SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_BACK) != 0;
         bool guide = SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_GUIDE) != 0;
-        bool l3r3  = SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_LEFTSTICK) != 0 &&
-                     SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_RIGHTSTICK) != 0;
-        bool lrs   = (st.buttons & 0x00000100u) && (st.buttons & 0x00000200u) && (st.buttons & 0x00000008u);
-        menu_combo = guide || l3r3 || lrs;
+        menu_combo = back || guide;
     }
     if (menu_combo && !m_prev_menu_combo) {
         std::lock_guard<std::mutex> olk(m_overlay_mtx);
@@ -360,29 +434,38 @@ void GPURenderer::pump_events() {
     m_prev_menu_combo = menu_combo;
 
     bool menu_open = false;
+    bool renaming_active = false;
     {
         std::lock_guard<std::mutex> olk(m_overlay_mtx);
         menu_open = m_overlay.is_open();
-        if (menu_open) {
-            bool cur[6] = {
+        renaming_active = menu_open && m_overlay.is_renaming();
+        if (menu_open && !renaming_active) {
+            bool cur[8] = {
                 (st.buttons & 0x00000010u) != 0 || st.ly < 0x40, // Up
                 (st.buttons & 0x00000040u) != 0 || st.ly > 0xC0, // Down
                 (st.buttons & 0x00000080u) != 0 || st.lx < 0x40, // Left
                 (st.buttons & 0x00000020u) != 0 || st.lx > 0xC0, // Right
-                (st.buttons & 0x00004000u) != 0 || (st.buttons & 0x00000008u) != 0, // Confirm (Cross/A/Start/Space/Enter)
-                (st.buttons & 0x00002000u) != 0 || (st.buttons & 0x00000001u) != 0, // Cancel (Circle/B/Esc/Tab)
+                (st.buttons & 0x00004000u) != 0 || (st.buttons & 0x00000008u) != 0, // Confirm (A/Cross/Start/Space/Enter)
+                (st.buttons & 0x00002000u) != 0 || m_kb_escape,                      // Cancel (B/Circle/Esc/Backspace)
+                (st.buttons & 0x00000100u) != 0 || m_kb_tab_prev,                    // Prev Tab (L/Q/PageUp)
+                (st.buttons & 0x00000200u) != 0 || m_kb_tab_next,                    // Next Tab (R/E/PageDown/Tab)
             };
-            bool edge[6];
-            for (int i = 0; i < 6; ++i) {
+            bool edge[8];
+            for (int i = 0; i < 8; ++i) {
                 edge[i] = cur[i] && !m_prev_nav[i];
                 m_prev_nav[i] = cur[i];
             }
-            if (edge[0] || edge[1] || edge[2] || edge[3] || edge[4] || edge[5]) {
-                m_overlay.handle_input(edge[0], edge[1], edge[2], edge[3], edge[4], edge[5]);
+            if (edge[0] || edge[1] || edge[2] || edge[3] || edge[4] || edge[5] || edge[6] || edge[7]) {
+                m_overlay.handle_input(edge[0], edge[1], edge[2], edge[3], edge[4], edge[5], edge[6], edge[7]);
             }
         } else {
-            for (int i = 0; i < 6; ++i) m_prev_nav[i] = false;
+            for (int i = 0; i < 8; ++i) m_prev_nav[i] = false;
         }
+    }
+    if (renaming_active != m_was_renaming) {
+        if (renaming_active) SDL_StartTextInput();
+        else SDL_StopTextInput();
+        m_was_renaming = renaming_active;
     }
 
     {
@@ -762,6 +845,518 @@ void GPURenderer::init_default_shaders() {
     glGenVertexArrays(1, &m_default_vao);
     glGenBuffers(1, &m_default_vbo);
     glGenBuffers(1, &m_default_ebo);
+}
+
+void GPURenderer::init_aa_shaders() {
+    auto compile_aa = [](const char* vs_src, const char* fs_src, const char* tag) -> GLuint {
+        auto check = [&](GLuint sh, const char* stage) {
+            GLint ok = 0;
+            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+                char log[1024];
+                glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+                std::cerr << "[GPURenderer] AA shader compile error (" << tag << " " << stage << "): " << log << "\n";
+            }
+        };
+        GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(vs, 1, &vs_src, nullptr);
+        glCompileShader(vs);
+        check(vs, "VS");
+
+        GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(fs, 1, &fs_src, nullptr);
+        glCompileShader(fs);
+        check(fs, "FS");
+
+        GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        GLint ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[1024];
+            glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+            std::cerr << "[GPURenderer] AA shader link error (" << tag << "): " << log << "\n";
+        }
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        return prog;
+    };
+
+    const char* aa_vs = R"GLSL(
+        #version 330 core
+        out vec2 vUV;
+        uniform int uFlipY;
+        void main() {
+            vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0,
+                            (gl_VertexID == 2) ? 3.0 : -1.0);
+            vec2 uv = pos * 0.5 + 0.5;
+            vUV = (uFlipY != 0) ? vec2(uv.x, 1.0 - uv.y) : uv;
+            gl_Position = vec4(pos, 0.0, 1.0);
+        }
+    )GLSL";
+
+    // FXAA 3.11 High Quality (luma-guided edge search + subpixel AA)
+    const char* fxaa_fs = R"GLSL(
+        #version 330 core
+        in vec2 vUV;
+        out vec4 FragColor;
+        uniform sampler2D uColorTex;
+        uniform vec2 uTexelSize;
+
+        float rgb2luma(vec3 rgb) {
+            return dot(rgb, vec3(0.299, 0.587, 0.114));
+        }
+
+        void main() {
+            vec3 rgbM = texture(uColorTex, vUV).rgb;
+            float lumaM  = rgb2luma(rgbM);
+            float lumaN  = rgb2luma(texture(uColorTex, vUV + vec2( 0.0, -uTexelSize.y)).rgb);
+            float lumaS  = rgb2luma(texture(uColorTex, vUV + vec2( 0.0,  uTexelSize.y)).rgb);
+            float lumaW  = rgb2luma(texture(uColorTex, vUV + vec2(-uTexelSize.x,  0.0)).rgb);
+            float lumaE  = rgb2luma(texture(uColorTex, vUV + vec2( uTexelSize.x,  0.0)).rgb);
+
+            float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+            float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+            float lumaRange = lumaMax - lumaMin;
+
+            if (lumaRange < max(0.0312, lumaMax * 0.125)) {
+                FragColor = vec4(rgbM, 1.0);
+                return;
+            }
+
+            float lumaNW = rgb2luma(texture(uColorTex, vUV + vec2(-uTexelSize.x, -uTexelSize.y)).rgb);
+            float lumaNE = rgb2luma(texture(uColorTex, vUV + vec2( uTexelSize.x, -uTexelSize.y)).rgb);
+            float lumaSW = rgb2luma(texture(uColorTex, vUV + vec2(-uTexelSize.x,  uTexelSize.y)).rgb);
+            float lumaSE = rgb2luma(texture(uColorTex, vUV + vec2( uTexelSize.x,  uTexelSize.y)).rgb);
+
+            float lumaNS = lumaN + lumaS;
+            float lumaWE = lumaW + lumaE;
+            float lumaNWSW = lumaNW + lumaSW;
+            float lumaNENE = lumaNE + lumaSE;
+            float lumaNWNE = lumaNW + lumaNE;
+            float lumaSWSE = lumaSW + lumaSE;
+
+            float edgeHorz = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNENE);
+            float edgeVert = abs(-2.0 * lumaN + lumaNWNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSWSE);
+            bool isHorz = (edgeHorz >= edgeVert);
+
+            float luma1 = isHorz ? lumaN : lumaW;
+            float luma2 = isHorz ? lumaS : lumaE;
+            float grad1 = abs(luma1 - lumaM);
+            float grad2 = abs(luma2 - lumaM);
+            bool is1Steepest = (grad1 >= grad2);
+            float gradScaled = 0.25 * max(grad1, grad2);
+
+            float stepLen = isHorz ? uTexelSize.y : uTexelSize.x;
+            float lumaLocalAvg = 0.0;
+            if (is1Steepest) {
+                stepLen = -stepLen;
+                lumaLocalAvg = 0.5 * (luma1 + lumaM);
+            } else {
+                lumaLocalAvg = 0.5 * (luma2 + lumaM);
+            }
+
+            vec2 curUV = vUV;
+            if (isHorz) curUV.y += stepLen * 0.5;
+            else        curUV.x += stepLen * 0.5;
+
+            vec2 offset = isHorz ? vec2(uTexelSize.x, 0.0) : vec2(0.0, uTexelSize.y);
+            vec2 uv1 = curUV - offset;
+            vec2 uv2 = curUV + offset;
+
+            float lumaEnd1 = rgb2luma(texture(uColorTex, uv1).rgb) - lumaLocalAvg;
+            float lumaEnd2 = rgb2luma(texture(uColorTex, uv2).rgb) - lumaLocalAvg;
+            bool reached1 = abs(lumaEnd1) >= gradScaled;
+            bool reached2 = abs(lumaEnd2) >= gradScaled;
+            bool reachedBoth = reached1 && reached2;
+
+            if (!reached1) uv1 -= offset;
+            if (!reached2) uv2 += offset;
+
+            if (!reachedBoth) {
+                for (int i = 0; i < 7; ++i) {
+                    float mult = (i >= 4) ? 2.0 : 1.0;
+                    if (!reached1) {
+                        lumaEnd1 = rgb2luma(texture(uColorTex, uv1).rgb) - lumaLocalAvg;
+                        reached1 = abs(lumaEnd1) >= gradScaled;
+                    }
+                    if (!reached2) {
+                        lumaEnd2 = rgb2luma(texture(uColorTex, uv2).rgb) - lumaLocalAvg;
+                        reached2 = abs(lumaEnd2) >= gradScaled;
+                    }
+                    if (reached1 && reached2) break;
+                    if (!reached1) uv1 -= offset * mult;
+                    if (!reached2) uv2 += offset * mult;
+                }
+            }
+
+            float dist1 = isHorz ? (vUV.x - uv1.x) : (vUV.y - uv1.y);
+            float dist2 = isHorz ? (uv2.x - vUV.x) : (uv2.y - vUV.y);
+            bool dir1 = dist1 < dist2;
+            float distFinal = min(dist1, dist2);
+            float edgeThickness = dist1 + dist2;
+            float pixelOffset = -distFinal / max(edgeThickness, 1e-5) + 0.5;
+
+            bool isLumaCenterSmaller = lumaM < lumaLocalAvg;
+            bool correctVariation = ((dir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+            float finalOffset = correctVariation ? pixelOffset : 0.0;
+
+            float lumaAvg = (1.0 / 12.0) * (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNENE);
+            float sub1 = clamp(abs(lumaAvg - lumaM) / lumaRange, 0.0, 1.0);
+            float sub2 = (-2.0 * sub1 + 3.0) * sub1 * sub1;
+            float subOffset = sub2 * sub2 * 0.75;
+            finalOffset = max(finalOffset, subOffset);
+
+            vec2 finalUV = vUV;
+            if (isHorz) finalUV.y += finalOffset * stepLen;
+            else        finalUV.x += finalOffset * stepLen;
+
+            FragColor = vec4(texture(uColorTex, finalUV).rgb, 1.0);
+        }
+    )GLSL";
+
+    // SMAA Pass 1: Color Edge Detection with Local Contrast Adaptation
+    const char* smaa_edge_fs = R"GLSL(
+        #version 330 core
+        in vec2 vUV;
+        out vec2 OutEdges;
+        uniform sampler2D uColorTex;
+        uniform vec2 uTexelSize;
+
+        float max3(vec3 v) { return max(max(v.x, v.y), v.z); }
+
+        void main() {
+            const float kThreshold = 0.06;
+            const float kLocalContrastFactor = 2.0;
+
+            vec3 C   = texture(uColorTex, vUV).rgb;
+            vec3 C_L = texture(uColorTex, vUV + vec2(-uTexelSize.x,  0.0)).rgb;
+            vec3 C_T = texture(uColorTex, vUV + vec2( 0.0, -uTexelSize.y)).rgb;
+
+            float dL = max3(abs(C - C_L));
+            float dT = max3(abs(C - C_T));
+
+            vec2 edges = step(vec2(kThreshold), vec2(dL, dT));
+            if (dot(edges, vec2(1.0)) == 0.0) {
+                OutEdges = vec2(0.0);
+                return;
+            }
+
+            vec3 C_R  = texture(uColorTex, vUV + vec2( uTexelSize.x,  0.0)).rgb;
+            vec3 C_B  = texture(uColorTex, vUV + vec2( 0.0,  uTexelSize.y)).rgb;
+            vec3 C_LL = texture(uColorTex, vUV + vec2(-2.0 * uTexelSize.x,  0.0)).rgb;
+            vec3 C_TT = texture(uColorTex, vUV + vec2( 0.0, -2.0 * uTexelSize.y)).rgb;
+
+            float dR  = max3(abs(C - C_R));
+            float dB  = max3(abs(C - C_B));
+            float dLL = max3(abs(C_L - C_LL));
+            float dTT = max3(abs(C_T - C_TT));
+
+            float maxDelta = max(max(dL, dT), max(dR, dB));
+            float finalMax = max(maxDelta, max(dLL, dTT));
+
+            edges.x *= step(finalMax, kLocalContrastFactor * dL);
+            edges.y *= step(finalMax, kLocalContrastFactor * dT);
+            OutEdges = edges;
+        }
+    )GLSL";
+
+    // SMAA Pass 2: Morphological Pattern Search & Analytical Trapezoid Blend Weights
+    const char* smaa_weight_fs = R"GLSL(
+        #version 330 core
+        in vec2 vUV;
+        out vec4 OutWeights;
+        uniform sampler2D uEdgesTex;
+        uniform vec2 uTexelSize;
+
+        vec2 compute_area(float dA, float dB, bool e1_pos, bool e1_neg, bool e2_pos, bool e2_neg) {
+            float total = dA + dB;
+            float wA, wB;
+            if (total < 1.5) {
+                wA = 0.25;
+                wB = 0.25;
+            } else {
+                float halfL = total * 0.5;
+                wA = clamp(0.5 * (1.0 - (dA + 0.5) / halfL), 0.0, 0.5);
+                wB = clamp(0.5 * (1.0 - (dB + 0.5) / halfL), 0.0, 0.5);
+            }
+            float aNeg = (e1_neg ? wA : 0.0) + (e2_neg ? wB : 0.0);
+            float aPos = (e1_pos ? wA : 0.0) + (e2_pos ? wB : 0.0);
+            return clamp(vec2(aNeg, aPos), 0.0, 0.5);
+        }
+
+        void main() {
+            const int kMaxSteps = 12;
+            vec2 e = texture(uEdgesTex, vUV).rg;
+            vec4 weights = vec4(0.0);
+
+            // Horizontal edge on top boundary (e.g > 0.5): search left & right
+            if (e.g > 0.5) {
+                int dL = 0;
+                for (int i = 1; i <= kMaxSteps; ++i) {
+                    if (texture(uEdgesTex, vUV + vec2(-float(i) * uTexelSize.x, 0.0)).g > 0.5) dL = i;
+                    else break;
+                }
+                int dR = 0;
+                for (int i = 1; i <= kMaxSteps; ++i) {
+                    if (texture(uEdgesTex, vUV + vec2(float(i) * uTexelSize.x, 0.0)).g > 0.5) dR = i;
+                    else break;
+                }
+                // Crossing vertical edges (r channel) at left & right endpoints
+                vec2 uvL = vUV + vec2(-float(dL) * uTexelSize.x, 0.0);
+                vec2 uvR = vUV + vec2(float(dR + 1) * uTexelSize.x, 0.0);
+                bool e1_up   = texture(uEdgesTex, uvL + vec2(0.0, -uTexelSize.y)).r > 0.5;
+                bool e1_down = texture(uEdgesTex, uvL).r > 0.5;
+                bool e2_up   = texture(uEdgesTex, uvR + vec2(0.0, -uTexelSize.y)).r > 0.5;
+                bool e2_down = texture(uEdgesTex, uvR).r > 0.5;
+                // weights.r = pull from top (y-1) into (x,y), weights.g = pull from (x,y) into (x,y-1)
+                weights.rg = compute_area(float(dL), float(dR), e1_down, e1_up, e2_down, e2_up);
+            }
+
+            // Vertical edge on left boundary (e.r > 0.5): search up & down
+            if (e.r > 0.5) {
+                int dU = 0;
+                for (int i = 1; i <= kMaxSteps; ++i) {
+                    if (texture(uEdgesTex, vUV + vec2(0.0, -float(i) * uTexelSize.y)).r > 0.5) dU = i;
+                    else break;
+                }
+                int dD = 0;
+                for (int i = 1; i <= kMaxSteps; ++i) {
+                    if (texture(uEdgesTex, vUV + vec2(0.0, float(i) * uTexelSize.y)).r > 0.5) dD = i;
+                    else break;
+                }
+                // Crossing horizontal edges (g channel) at top & bottom endpoints
+                vec2 uvU = vUV + vec2(0.0, -float(dU) * uTexelSize.y);
+                vec2 uvD = vUV + vec2(0.0, float(dD + 1) * uTexelSize.y);
+                bool e1_left  = texture(uEdgesTex, uvU + vec2(-uTexelSize.x, 0.0)).g > 0.5;
+                bool e1_right = texture(uEdgesTex, uvU).g > 0.5;
+                bool e2_left  = texture(uEdgesTex, uvD + vec2(-uTexelSize.x, 0.0)).g > 0.5;
+                bool e2_right = texture(uEdgesTex, uvD).g > 0.5;
+                // weights.b = pull from left (x-1) into (x,y), weights.a = pull from (x,y) into (x-1,y)
+                weights.ba = compute_area(float(dU), float(dD), e1_right, e1_left, e2_right, e2_left);
+            }
+
+            OutWeights = weights;
+        }
+    )GLSL";
+
+    // SMAA Pass 3: Neighborhood Blending
+    const char* smaa_blend_fs = R"GLSL(
+        #version 330 core
+        in vec2 vUV;
+        out vec4 FragColor;
+        uniform sampler2D uColorTex;
+        uniform sampler2D uWeightsTex;
+        uniform vec2 uTexelSize;
+
+        void main() {
+            vec4 a;
+            a.x = texture(uWeightsTex, vUV + vec2(uTexelSize.x, 0.0)).a; // pull right
+            a.y = texture(uWeightsTex, vUV + vec2(0.0, uTexelSize.y)).g; // pull bottom
+            vec4 curW = texture(uWeightsTex, vUV);
+            a.z = curW.r; // pull top
+            a.w = curW.b; // pull left
+
+            if (dot(a, vec4(1.0)) < 1e-5) {
+                FragColor = vec4(texture(uColorTex, vUV).rgb, 1.0);
+                return;
+            }
+
+            bool horiz = max(a.x, a.w) > max(a.y, a.z);
+            vec2 blendOffset = horiz ? vec2(a.x, a.w) : vec2(a.y, a.z);
+            vec2 blendWeight = blendOffset / max(blendOffset.x + blendOffset.y, 1e-5);
+
+            vec2 d1 = horiz ? vec2( blendOffset.x * uTexelSize.x, 0.0) : vec2(0.0,  blendOffset.x * uTexelSize.y);
+            vec2 d2 = horiz ? vec2(-blendOffset.y * uTexelSize.x, 0.0) : vec2(0.0, -blendOffset.y * uTexelSize.y);
+
+            vec3 c1 = texture(uColorTex, vUV + d1).rgb;
+            vec3 c2 = texture(uColorTex, vUV + d2).rgb;
+            FragColor = vec4(blendWeight.x * c1 + blendWeight.y * c2, 1.0);
+        }
+    )GLSL";
+
+    m_fxaa_prog        = compile_aa(aa_vs, fxaa_fs,        "FXAA");
+    m_smaa_edge_prog   = compile_aa(aa_vs, smaa_edge_fs,   "SMAA_EDGE");
+    m_smaa_weight_prog = compile_aa(aa_vs, smaa_weight_fs, "SMAA_WEIGHT");
+    m_smaa_blend_prog  = compile_aa(aa_vs, smaa_blend_fs,  "SMAA_BLEND");
+
+    m_aa_loc.fxaa_tex     = glGetUniformLocation(m_fxaa_prog,        "uColorTex");
+    m_aa_loc.fxaa_texel   = glGetUniformLocation(m_fxaa_prog,        "uTexelSize");
+    m_aa_loc.fxaa_flipy   = glGetUniformLocation(m_fxaa_prog,        "uFlipY");
+
+    m_aa_loc.edge_tex     = glGetUniformLocation(m_smaa_edge_prog,   "uColorTex");
+    m_aa_loc.edge_texel   = glGetUniformLocation(m_smaa_edge_prog,   "uTexelSize");
+    m_aa_loc.edge_flipy   = glGetUniformLocation(m_smaa_edge_prog,   "uFlipY");
+
+    m_aa_loc.weight_tex   = glGetUniformLocation(m_smaa_weight_prog, "uEdgesTex");
+    m_aa_loc.weight_texel = glGetUniformLocation(m_smaa_weight_prog, "uTexelSize");
+    m_aa_loc.weight_flipy = glGetUniformLocation(m_smaa_weight_prog, "uFlipY");
+
+    m_aa_loc.blend_color  = glGetUniformLocation(m_smaa_blend_prog,  "uColorTex");
+    m_aa_loc.blend_weight = glGetUniformLocation(m_smaa_blend_prog,  "uWeightsTex");
+    m_aa_loc.blend_texel  = glGetUniformLocation(m_smaa_blend_prog,  "uTexelSize");
+    m_aa_loc.blend_flipy  = glGetUniformLocation(m_smaa_blend_prog,  "uFlipY");
+
+    glGenVertexArrays(1, &m_aa_quad_vao);
+}
+
+void GPURenderer::ensure_aa_targets(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return;
+    if (m_aa_edges_fbo != 0 && m_aa_weights_fbo != 0 && m_aa_fbo_w == w && m_aa_fbo_h == h) {
+        return;
+    }
+    if (m_aa_edges_fbo == 0) glGenFramebuffers(1, &m_aa_edges_fbo);
+    if (m_aa_edges_tex == 0) glGenTextures(1, &m_aa_edges_tex);
+    if (m_aa_weights_fbo == 0) glGenFramebuffers(1, &m_aa_weights_fbo);
+    if (m_aa_weights_tex == 0) glGenTextures(1, &m_aa_weights_tex);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_aa_edges_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RG, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_aa_edges_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_aa_edges_tex, 0);
+
+    glBindTexture(GL_TEXTURE_2D, m_aa_weights_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_aa_weights_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_aa_weights_tex, 0);
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    m_aa_fbo_w = w;
+    m_aa_fbo_h = h;
+}
+
+void GPURenderer::ensure_aa_src_target(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return;
+    if (m_aa_src_fbo != 0 && m_aa_src_w == w && m_aa_src_h == h) return;
+    if (m_aa_src_fbo == 0) glGenFramebuffers(1, &m_aa_src_fbo);
+    if (m_aa_src_tex == 0) glGenTextures(1, &m_aa_src_tex);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_aa_src_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, m_aa_src_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_aa_src_tex, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    m_aa_src_w = w;
+    m_aa_src_h = h;
+}
+
+void GPURenderer::resolve_active_msaa_unlocked() {
+    if (!m_active_fbo_is_msaa || m_active_fbo_va == 0) {
+        m_active_fbo_is_msaa = false;
+        return;
+    }
+    auto it = m_fbos.find(m_active_fbo_va);
+    if (it != m_fbos.end() && it->second.msaa_fbo != 0 && it->second.fbo != 0) {
+        const auto& fbo_st = it->second;
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_st.msaa_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_st.fbo);
+        glBlitFramebuffer(0, 0, static_cast<GLint>(fbo_st.gl_width), static_cast<GLint>(fbo_st.gl_height),
+                          0, 0, static_cast<GLint>(fbo_st.gl_width), static_cast<GLint>(fbo_st.gl_height),
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    m_active_fbo_is_msaa = false;
+}
+
+void GPURenderer::present_with_aa(GLuint src_tex, int src_w, int src_h, int vx, int vy, int vw, int vh,
+                                  uint32_t aa_mode, bool flip_y) {
+    if (src_tex == 0 || src_w <= 0 || src_h <= 0 || m_aa_quad_vao == 0) return;
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    const float tx = 1.0f / static_cast<float>(src_w);
+    const float ty = 1.0f / static_cast<float>(src_h);
+    glBindVertexArray(m_aa_quad_vao);
+
+    if (aa_mode == 1 && m_fxaa_prog != 0) {
+        // Single-pass FXAA 3.11 directly to default framebuffer viewport
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(vx, vy, vw, vh);
+        glUseProgram(m_fxaa_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src_tex);
+        glUniform1i(m_aa_loc.fxaa_tex, 0);
+        glUniform2f(m_aa_loc.fxaa_texel, tx, ty);
+        glUniform1i(m_aa_loc.fxaa_flipy, flip_y ? 1 : 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    } else if (aa_mode == 2 && m_smaa_edge_prog != 0 && m_smaa_weight_prog != 0 && m_smaa_blend_prog != 0) {
+        // 3-pass SMAA 1x at full internal source resolution
+        ensure_aa_targets(static_cast<uint32_t>(src_w), static_cast<uint32_t>(src_h));
+
+        // Pass 1: Edge Detection
+        glBindFramebuffer(GL_FRAMEBUFFER, m_aa_edges_fbo);
+        glViewport(0, 0, src_w, src_h);
+        glUseProgram(m_smaa_edge_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src_tex);
+        glUniform1i(m_aa_loc.edge_tex, 0);
+        glUniform2f(m_aa_loc.edge_texel, tx, ty);
+        glUniform1i(m_aa_loc.edge_flipy, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 2: Blend Weight Calculation
+        glBindFramebuffer(GL_FRAMEBUFFER, m_aa_weights_fbo);
+        glViewport(0, 0, src_w, src_h);
+        glUseProgram(m_smaa_weight_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_aa_edges_tex);
+        glUniform1i(m_aa_loc.weight_tex, 0);
+        glUniform2f(m_aa_loc.weight_texel, tx, ty);
+        glUniform1i(m_aa_loc.weight_flipy, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 3: Neighborhood Blending to default framebuffer viewport
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(vx, vy, vw, vh);
+        glUseProgram(m_smaa_blend_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src_tex);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, m_aa_weights_tex);
+        glUniform1i(m_aa_loc.blend_color, 0);
+        glUniform1i(m_aa_loc.blend_weight, 1);
+        glUniform2f(m_aa_loc.blend_texel, tx, ty);
+        glUniform1i(m_aa_loc.blend_flipy, flip_y ? 1 : 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
 void GPURenderer::unswizzle_morton(const uint8_t* src, uint8_t* dst, uint32_t width, uint32_t height, uint32_t bpp) {
@@ -1975,6 +2570,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 vh = static_cast<int>(dw / target_aspect + 0.5f);
                 vy = (dh - vh) / 2;
             }
+            resolve_active_msaa_unlocked();
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDisable(GL_SCISSOR_TEST);
             glViewport(0, 0, dw, dh);
@@ -2789,8 +3385,54 @@ void GPURenderer::begin_scene(uint32_t color_data_va, uint32_t width, uint32_t h
             std::cout << "[GPU-FBO] Created/Resized " << (is_depth_only ? "Depth/Shadow " : "") << "FBO for data=0x"
                       << std::hex << color_data_va << std::dec << " (logical " << width << "x" << height
                       << " -> internal " << gl_w << "x" << gl_h << ")\n";
+        }
+
+        // MSAA 4x path: draw color scenes into multisample renderbuffer FBO, resolved to fbo_st.fbo on end_scene()
+        bool use_msaa = (!is_depth_only && m_aa_mode.load(std::memory_order_acquire) == 3u);
+        if (use_msaa) {
+            static GLint s_max_samples = 0;
+            if (s_max_samples == 0) {
+                glGetIntegerv(GL_MAX_SAMPLES, &s_max_samples);
+                if (s_max_samples < 1) s_max_samples = 1;
+            }
+            uint32_t samples = static_cast<uint32_t>(std::min<GLint>(4, s_max_samples));
+            if (samples >= 2) {
+                if (fbo_st.msaa_fbo == 0 || fbo_st.msaa_w != gl_w || fbo_st.msaa_h != gl_h || fbo_st.msaa_samples != samples) {
+                    if (fbo_st.msaa_fbo == 0) glGenFramebuffers(1, &fbo_st.msaa_fbo);
+                    if (fbo_st.msaa_color_rb == 0) glGenRenderbuffers(1, &fbo_st.msaa_color_rb);
+                    if (fbo_st.msaa_depth_rb == 0) glGenRenderbuffers(1, &fbo_st.msaa_depth_rb);
+
+                    glBindRenderbuffer(GL_RENDERBUFFER, fbo_st.msaa_color_rb);
+                    glRenderbufferStorageMultisample(GL_RENDERBUFFER, static_cast<GLsizei>(samples), GL_RGBA8, gl_w, gl_h);
+                    glBindRenderbuffer(GL_RENDERBUFFER, fbo_st.msaa_depth_rb);
+                    glRenderbufferStorageMultisample(GL_RENDERBUFFER, static_cast<GLsizei>(samples), GL_DEPTH24_STENCIL8, gl_w, gl_h);
+                    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+                    glBindFramebuffer(GL_FRAMEBUFFER, fbo_st.msaa_fbo);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, fbo_st.msaa_color_rb);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo_st.msaa_depth_rb);
+                    GLenum ms_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                    if (ms_status != GL_FRAMEBUFFER_COMPLETE) {
+                        std::cerr << "[GPU-MSAA] Incomplete MSAA FBO status=0x" << std::hex << ms_status << std::dec << "\n";
+                        use_msaa = false;
+                    } else {
+                        fbo_st.msaa_w = gl_w;
+                        fbo_st.msaa_h = gl_h;
+                        fbo_st.msaa_samples = samples;
+                    }
+                }
+            } else {
+                use_msaa = false;
+            }
+        }
+
+        if (use_msaa) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo_st.msaa_fbo);
+            glEnable(GL_MULTISAMPLE);
+            m_active_fbo_is_msaa = true;
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, fbo_st.fbo);
+            m_active_fbo_is_msaa = false;
         }
         glViewport(0, 0, gl_w, gl_h);
         m_active_fbo_va = color_data_va;
@@ -2801,6 +3443,7 @@ void GPURenderer::begin_scene(uint32_t color_data_va, uint32_t width, uint32_t h
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, 960, 544);
         m_active_fbo_va = 0;
+        m_active_fbo_is_msaa = false;
     }
 
     glDisable(GL_SCISSOR_TEST);
@@ -2918,6 +3561,7 @@ void GPURenderer::end_scene() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_initialized) return;
     ScopedGLContext gl_guard(m_window, m_gl_context);
+    resolve_active_msaa_unlocked();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     m_active_fbo_va = 0;
 
@@ -3017,6 +3661,7 @@ void GPURenderer::swap_buffers() {
         if (dw <= 0) dw = 960;
         if (dh <= 0) dh = 544;
 
+        const uint32_t aa_mode = m_aa_mode.load(std::memory_order_acquire);
         if (!m_drew_to_default_fb && m_last_rendered_fbo_va != 0 && m_fbos.count(m_last_rendered_fbo_va)) {
             int vx = 0, vy = 0, vw = dw, vh = dh;
             constexpr float target_aspect = 960.0f / 544.0f;
@@ -3035,10 +3680,23 @@ void GPURenderer::swap_buffers() {
             glDisable(GL_SCISSOR_TEST);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_st.fbo);
-            // FBO is rendered with uFlipY=1 (top-down Vita convention), so flip Y when blitting directly to default FB
-            glBlitFramebuffer(0, src_h, src_w, 0, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            if (aa_mode == 1u || aa_mode == 2u) {
+                // Apply post-process FXAA or 3-pass SMAA at full internal resolution, flipping Vita Y to GL Y
+                present_with_aa(fbo_st.color_tex, src_w, src_h, vx, vy, vw, vh, aa_mode, true);
+            } else {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_st.fbo);
+                // FBO is rendered with uFlipY=1 (top-down Vita convention), so flip Y when blitting directly to default FB
+                glBlitFramebuffer(0, src_h, src_w, 0, vx, vy, vx + vw, vy + vh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+        } else if (m_drew_to_default_fb && (aa_mode == 1u || aa_mode == 2u)) {
+            ensure_aa_src_target(static_cast<uint32_t>(dw), static_cast<uint32_t>(dh));
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_aa_src_fbo);
+            glBlitFramebuffer(0, 0, dw, dh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            present_with_aa(m_aa_src_tex, dw, dh, 0, 0, dw, dh, aa_mode, false);
         }
         if (!m_pending_captures.empty()) {
             for (const auto& path : m_pending_captures) {
@@ -3048,7 +3706,27 @@ void GPURenderer::swap_buffers() {
         }
         {
             std::lock_guard<std::mutex> olk(m_overlay_mtx);
+            static const bool s_capture_ui = (std::getenv("SK_CAPTURE_UI") != nullptr && std::string(std::getenv("SK_CAPTURE_UI")) == "1");
+            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80)) {
+                if (!m_overlay.is_open()) m_overlay.toggle();
+                if (m_frame_count == 60) m_overlay.set_tab(OverlayMenu::Tab::Graphics);
+                if (m_frame_count == 70) m_overlay.set_tab(OverlayMenu::Tab::Mods);
+                if (m_frame_count == 80) m_overlay.set_tab(OverlayMenu::Tab::Saves);
+            }
             m_overlay.render(dw, dh, m_current_fps);
+            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80)) {
+                glFinish();
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                std::vector<uint8_t> px(dw * dh * 4), flipped(dw * dh * 4);
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                for (int y = 0; y < dh; ++y)
+                    std::memcpy(flipped.data() + y * dw * 4, px.data() + (dh - 1 - y) * dw * 4, dw * 4);
+                const char* name = (m_frame_count == 60) ? "captures/ui_graphics.bmp"
+                                 : (m_frame_count == 70) ? "captures/ui_mods.bmp"
+                                                         : "captures/ui_saves.bmp";
+                save_rgba_bmp(name, flipped.data(), static_cast<uint32_t>(dw), static_cast<uint32_t>(dh));
+            }
         }
         m_drew_to_default_fb = false;
         g_cleared_fbos_this_frame.clear();

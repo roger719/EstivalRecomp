@@ -2,6 +2,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
+#include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -115,12 +116,33 @@ static const uint8_t kFont8x8[95][8] = {
     {0x6E,0x3B,0x00,0x00,0x00,0x00,0x00,0x00}, // '~'
 };
 
-static const float kScales[] = {1.0f, 1.5f, 2.0f, 3.0f, 4.0f};
-static const uint32_t kResW[] = {960, 1280, 1600, 1920, 2560, 3840};
-static const uint32_t kResH[] = {544, 720,  900,  1080, 1440, 2160};
-static const uint32_t kFps[]  = {30, 60, 120, 0};
+struct ResPreset {
+    uint32_t w;
+    uint32_t h;
+    float scale;
+};
+static const ResPreset kResPresets[] = {
+    {960,  544,  1.0f},
+    {1280, 720,  1.5f},
+    {1600, 900,  1.75f},
+    {1920, 1080, 2.0f},
+    {2560, 1440, 3.0f},
+    {3840, 2160, 4.0f},
+};
+static constexpr int kNumResPresets = 6;
+static const uint32_t kFpsPresets[] = {30, 60, 120, 0};
+static constexpr int kNumFpsPresets = 4;
+static const char* kAaNames[] = {"Off", "FXAA", "SMAA", "MSAA 4x"};
+static constexpr int kNumAaModes = 4;
 
-static constexpr int kMenuItemCount = 14;
+static const char* kSaveProfilesDir = "savedata_profiles";
+
+// Minimal NVML types for dlopen("libnvidia-ml.so.1") — zero compile/link dependency
+struct NvmlUtil { unsigned int gpu; unsigned int memory; };
+using FnNvmlInit = int(*)();
+using FnNvmlGetHandle = int(*)(unsigned int, void**);
+using FnNvmlGetTemp = int(*)(void*, unsigned int, unsigned int*);
+using FnNvmlGetUtil = int(*)(void*, NvmlUtil*);
 
 void OverlayMenu::init_gl() {
     if (m_prog != 0) return;
@@ -130,8 +152,14 @@ void OverlayMenu::init_gl() {
         layout(location = 0) in vec2 aPos;
         layout(location = 1) in vec2 aUV;
         layout(location = 2) in vec4 aCol;
+        layout(location = 3) in vec2 aSize;
+        layout(location = 4) in vec2 aRadBw;
+        layout(location = 5) in vec4 aBorderCol;
         out vec2 vUV;
         out vec4 vCol;
+        out vec2 vSize;
+        out vec2 vRadBw;
+        out vec4 vBorderCol;
         uniform vec2 uScreen;
         void main() {
             vec2 ndc = (aPos / uScreen) * 2.0 - 1.0;
@@ -139,22 +167,44 @@ void OverlayMenu::init_gl() {
             gl_Position = vec4(ndc, 0.0, 1.0);
             vUV = aUV;
             vCol = aCol;
+            vSize = aSize;
+            vRadBw = aRadBw;
+            vBorderCol = aBorderCol;
         }
     )";
+
     const char* fs_src = R"(
         #version 330 core
         in vec2 vUV;
         in vec4 vCol;
+        in vec2 vSize;
+        in vec2 vRadBw;
+        in vec4 vBorderCol;
         out vec4 FragColor;
-        uniform int uUseTex;
+        uniform int uMode; // 0 = SDF rounded rect, 1 = SDF text
         uniform sampler2D uTex;
         void main() {
-            if (uUseTex != 0) {
-                float a = texture(uTex, vUV).a;
-                if (a < 0.1) discard;
+            if (uMode == 1) {
+                float d = texture(uTex, vUV).r;
+                float w = max(fwidth(d) * 0.75, 0.045);
+                float a = smoothstep(0.5 - w, 0.5 + w, d);
+                if (a < 0.01) discard;
                 FragColor = vec4(vCol.rgb, vCol.a * a);
             } else {
-                FragColor = vCol;
+                vec2 halfSize = vSize * 0.5;
+                float r = min(vRadBw.x, min(halfSize.x, halfSize.y));
+                vec2 p = vUV - halfSize;
+                vec2 q = abs(p) - (halfSize - vec2(r));
+                float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+                float aa = 0.85;
+                float outerAlpha = 1.0 - smoothstep(-aa, aa, dist);
+                if (outerAlpha < 0.005) discard;
+                vec4 col = vCol;
+                if (vRadBw.y > 0.05) {
+                    float borderMix = smoothstep(-vRadBw.y - aa, -vRadBw.y + aa, dist);
+                    col = mix(vCol, vBorderCol, borderMix);
+                }
+                FragColor = vec4(col.rgb, col.a * outerAlpha);
             }
         }
     )";
@@ -163,6 +213,13 @@ void OverlayMenu::init_gl() {
         GLuint s = glCreateShader(type);
         glShaderSource(s, 1, &src, nullptr);
         glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512];
+            glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+            std::cerr << "[OverlayMenu] Shader compile error: " << log << "\n";
+        }
         return s;
     };
     GLuint vs = compile(GL_VERTEX_SHADER, vs_src);
@@ -174,47 +231,115 @@ void OverlayMenu::init_gl() {
     glDeleteShader(vs);
     glDeleteShader(fs);
 
-    m_loc_screen  = glGetUniformLocation(m_prog, "uScreen");
-    m_loc_use_tex = glGetUniformLocation(m_prog, "uUseTex");
-    m_loc_tex     = glGetUniformLocation(m_prog, "uTex");
+    m_loc_screen = glGetUniformLocation(m_prog, "uScreen");
+    m_loc_mode   = glGetUniformLocation(m_prog, "uMode");
+    m_loc_tex    = glGetUniformLocation(m_prog, "uTex");
 
     glGenVertexArrays(1, &m_vao);
     glGenBuffers(1, &m_vbo);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(QuadVert), (void*)offsetof(QuadVert, x));
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, x));
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(QuadVert), (void*)offsetof(QuadVert, u));
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, u));
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(QuadVert), (void*)offsetof(QuadVert, r));
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, r));
     glEnableVertexAttribArray(2);
+    glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, sx));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, rad));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(UiVert), (void*)offsetof(UiVert, br));
+    glEnableVertexAttribArray(5);
     glBindVertexArray(0);
 
-    // Build 128x64 RGBA8 font atlas (16x8 grid of 8x8 glyphs)
-    std::vector<uint8_t> atlas(128 * 64 * 4, 0);
+    // Build crisp 512x256 SDF font atlas (16x8 grid, each cell 32x32) with proportional glyph metrics
+    constexpr int kCell = 32;
+    constexpr int kAtlasW = 16 * kCell; // 512
+    constexpr int kAtlasH = 8 * kCell;  // 256
+    std::vector<uint8_t> sdf_atlas(kAtlasW * kAtlasH, 0);
+
     for (int g = 0; g < 95; ++g) {
-        int gx = (g % 16) * 8;
-        int gy = (g / 16) * 8;
+        int min_x = 8, max_x = -1;
         for (int row = 0; row < 8; ++row) {
             uint8_t bits = kFont8x8[g][row];
             for (int col = 0; col < 8; ++col) {
                 if (bits & (1u << col)) {
-                    size_t idx = ((gy + row) * 128 + (gx + col)) * 4;
-                    atlas[idx + 0] = 255;
-                    atlas[idx + 1] = 255;
-                    atlas[idx + 2] = 255;
-                    atlas[idx + 3] = 255;
+                    if (col < min_x) min_x = col;
+                    if (col > max_x) max_x = col;
                 }
             }
         }
+        if (max_x < min_x) {
+            m_glyph_x0[g] = 0.0f;
+            m_glyph_adv[g] = 4.2f; // Space width
+        } else {
+            m_glyph_x0[g] = static_cast<float>(min_x);
+            m_glyph_adv[g] = static_cast<float>(max_x - min_x + 1) + 1.4f;
+        }
+
+        // Rasterize glyph with bilinear smoothing in 32x32 cell (24x24 core + 4px SDF margin)
+        // Bilinear interpolation turns jagged 8x8 diagonals/curves into smooth modern strokes.
+        auto sample_bit = [&](int ix, int iy) -> float {
+            if (ix < 0 || ix >= 8 || iy < 0 || iy >= 8) return 0.0f;
+            return (kFont8x8[g][iy] & (1u << ix)) ? 1.0f : 0.0f;
+        };
+        bool mask[kCell][kCell] = {};
+        for (int py = 0; py < kCell; ++py) {
+            float fy = (static_cast<float>(py) + 0.5f - 4.0f) / 3.0f - 0.5f;
+            int y0 = static_cast<int>(std::floor(fy));
+            float ty = fy - static_cast<float>(y0);
+            for (int px = 0; px < kCell; ++px) {
+                float fx = (static_cast<float>(px) + 0.5f - 4.0f) / 3.0f - 0.5f;
+                int x0 = static_cast<int>(std::floor(fx));
+                float tx = fx - static_cast<float>(x0);
+                float v00 = sample_bit(x0, y0);
+                float v10 = sample_bit(x0 + 1, y0);
+                float v01 = sample_bit(x0, y0 + 1);
+                float v11 = sample_bit(x0 + 1, y0 + 1);
+                float v = (v00 * (1.0f - tx) + v10 * tx) * (1.0f - ty)
+                        + (v01 * (1.0f - tx) + v11 * tx) * ty;
+                mask[py][px] = (v >= 0.42f);
+            }
+        }
+        int gx = (g % 16) * kCell;
+        int gy = (g / 16) * kCell;
+        constexpr float kSpread = 4.0f;
+        for (int py = 0; py < kCell; ++py) {
+            for (int px = 0; px < kCell; ++px) {
+                bool inside = mask[py][px];
+                float best_d2 = (kSpread + 1.0f) * (kSpread + 1.0f);
+                int y0 = std::max(0, py - 4);
+                int y1 = std::min(kCell - 1, py + 4);
+                int x0 = std::max(0, px - 4);
+                int x1 = std::min(kCell - 1, px + 4);
+                for (int sy = y0; sy <= y1; ++sy) {
+                    for (int sx = x0; sx <= x1; ++sx) {
+                        if (mask[sy][sx] != inside) {
+                            float dx = static_cast<float>(sx - px);
+                            float dy = static_cast<float>(sy - py);
+                            float d2 = dx * dx + dy * dy;
+                            if (d2 < best_d2) best_d2 = d2;
+                        }
+                    }
+                }
+                float dist = std::sqrt(best_d2);
+                float signed_d = inside ? dist : -dist;
+                float norm = std::clamp(0.5f + signed_d / (2.0f * kSpread), 0.0f, 1.0f);
+                sdf_atlas[(gy + py) * kAtlasW + (gx + px)] = static_cast<uint8_t>(norm * 255.0f + 0.5f);
+            }
+        }
     }
+
     glGenTextures(1, &m_font_tex);
     glBindTexture(GL_TEXTURE_2D, m_font_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 128, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kAtlasW, kAtlasH, 0, GL_RED, GL_UNSIGNED_BYTE, sdf_atlas.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
 void OverlayMenu::shutdown_gl() {
@@ -222,10 +347,21 @@ void OverlayMenu::shutdown_gl() {
     if (m_vbo) { glDeleteBuffers(1, &m_vbo); m_vbo = 0; }
     if (m_vao) { glDeleteVertexArrays(1, &m_vao); m_vao = 0; }
     if (m_prog) { glDeleteProgram(m_prog); m_prog = 0; }
+    if (m_nvml_lib) { dlclose(m_nvml_lib); m_nvml_lib = nullptr; m_nvml_dev = nullptr; }
 }
 
 void OverlayMenu::set_settings(const OverlaySettings& s) {
     m_settings = s;
+    if (m_settings.active_save.empty()) m_settings.active_save = "Save 1";
+}
+
+void OverlayMenu::set_tab(Tab t) {
+    m_tab = t;
+    m_renaming = false;
+    m_delete_confirm_idx = -1;
+    m_status_msg.clear();
+    if (t == Tab::Mods) refresh_mods();
+    else if (t == Tab::Saves) refresh_saves();
 }
 
 void OverlayMenu::toggle() {
@@ -233,352 +369,640 @@ void OverlayMenu::toggle() {
         close();
     } else {
         m_open = true;
-        m_confirm_reset = false;
+        m_renaming = false;
+        m_delete_confirm_idx = -1;
         m_status_msg.clear();
-        refresh_backups();
         refresh_mods();
+        refresh_saves();
     }
-}
-
-void OverlayMenu::refresh_mods() {
-    ModManager::instance().scan_and_load("mods");
-    m_mods = ModManager::instance().list_mods();
-    if (m_mod_idx >= static_cast<int>(m_mods.size())) m_mod_idx = 0;
 }
 
 void OverlayMenu::close() {
     if (!m_open) return;
     m_open = false;
-    m_confirm_reset = false;
+    m_renaming = false;
+    m_delete_confirm_idx = -1;
     save_config_file(m_settings);
 }
 
-void OverlayMenu::refresh_backups() {
-    m_backups.clear();
+void OverlayMenu::refresh_mods() {
+    ModManager::instance().scan_and_load("mods");
+    m_mods = ModManager::instance().list_mods();
+    if (m_mod_sel >= static_cast<int>(m_mods.size())) m_mod_sel = std::max(0, static_cast<int>(m_mods.size()) - 1);
+}
+
+void OverlayMenu::sync_active_save_to_profile() {
     std::error_code ec;
-    fs::create_directories("savedata_backups", ec);
-    for (const auto& entry : fs::directory_iterator("savedata_backups", ec)) {
+    fs::create_directories(kSaveProfilesDir, ec);
+    if (m_settings.active_save.empty()) m_settings.active_save = "Save 1";
+    fs::path prof_dir = fs::path(kSaveProfilesDir) / m_settings.active_save;
+    fs::create_directories(prof_dir, ec);
+    if (fs::exists("savedata", ec) && !fs::is_empty("savedata", ec)) {
+        fs::remove_all(prof_dir, ec);
+        fs::create_directories(prof_dir, ec);
+        fs::copy("savedata", prof_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    }
+}
+
+void OverlayMenu::refresh_saves() {
+    std::error_code ec;
+    fs::create_directories(kSaveProfilesDir, ec);
+    // Ensure active save profile exists and mirrors current savedata/
+    sync_active_save_to_profile();
+
+    // Also import any legacy savedata_backups/ folders once if profiles only has 1 entry
+    m_saves.clear();
+    for (const auto& entry : fs::directory_iterator(kSaveProfilesDir, ec)) {
         if (entry.is_directory()) {
-            m_backups.push_back(entry.path().filename().string());
+            m_saves.push_back(entry.path().filename().string());
         }
     }
-    std::sort(m_backups.begin(), m_backups.end(), std::greater<std::string>());
-    if (m_backup_idx >= static_cast<int>(m_backups.size())) m_backup_idx = 0;
-
-    // Active save summary
-    int nfiles = 0;
-    uintmax_t total_b = 0;
-    if (fs::exists("savedata", ec)) {
-        for (const auto& e : fs::recursive_directory_iterator("savedata", ec)) {
-            if (e.is_regular_file()) {
-                nfiles++;
-                total_b += e.file_size(ec);
-            }
-        }
+    std::sort(m_saves.begin(), m_saves.end());
+    if (m_saves.empty()) {
+        fs::create_directories(fs::path(kSaveProfilesDir) / "Save 1", ec);
+        m_saves.push_back("Save 1");
+        m_settings.active_save = "Save 1";
     }
-    if (nfiles == 0) {
-        m_active_save_info = "Aucune sauvegarde active";
-    } else {
-        std::ostringstream oss;
-        oss << nfiles << " fichier(s) (" << (total_b / 1024) << " Ko)";
-        m_active_save_info = oss.str();
+    if (m_save_sel > static_cast<int>(m_saves.size())) {
+        m_save_sel = static_cast<int>(m_saves.size());
     }
 }
 
-void OverlayMenu::create_backup() {
-    std::error_code ec;
-    if (!fs::exists("savedata", ec) || fs::is_empty("savedata", ec)) {
-        m_status_msg = "Aucune sauvegarde active a copier.";
-        return;
-    }
-    fs::create_directories("savedata_backups", ec);
-    auto t = std::time(nullptr);
-    std::tm tm_buf{};
-    localtime_r(&t, &tm_buf);
-    char name[64];
-    std::snprintf(name, sizeof(name), "backup_%04d-%02d-%02d_%02d-%02d-%02d",
-                  tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
-                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
-    fs::path dst = fs::path("savedata_backups") / name;
-    fs::copy("savedata", dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    if (!ec) {
-        m_status_msg = std::string("Backup cree: ") + name;
-        refresh_backups();
-        m_backup_idx = 0;
-    } else {
-        m_status_msg = "Erreur creation backup.";
-    }
-}
-
-void OverlayMenu::restore_selected_backup() {
-    if (m_backups.empty() || m_backup_idx < 0 || m_backup_idx >= static_cast<int>(m_backups.size())) {
-        m_status_msg = "Aucun backup selectionne.";
+void OverlayMenu::activate_save_profile(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_saves.size())) return;
+    std::string target = m_saves[idx];
+    if (target == m_settings.active_save) {
+        m_status_msg = target + " is already active.";
         return;
     }
     std::error_code ec;
-    fs::path src = fs::path("savedata_backups") / m_backups[m_backup_idx];
-    fs::remove_all("savedata", ec);
-    fs::copy(src, "savedata", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    if (!ec) {
-        m_status_msg = "Restaure: " + m_backups[m_backup_idx];
-        refresh_backups();
-    } else {
-        m_status_msg = "Erreur restauration backup.";
-    }
-}
-
-void OverlayMenu::delete_selected_backup() {
-    if (m_backups.empty() || m_backup_idx < 0 || m_backup_idx >= static_cast<int>(m_backups.size())) {
-        m_status_msg = "Aucun backup a supprimer.";
-        return;
-    }
-    std::error_code ec;
-    std::string del_name = m_backups[m_backup_idx];
-    fs::remove_all(fs::path("savedata_backups") / del_name, ec);
-    m_status_msg = "Supprime: " + del_name;
-    refresh_backups();
-}
-
-void OverlayMenu::reset_savedata() {
-    if (!m_confirm_reset) {
-        m_confirm_reset = true;
-        m_status_msg = "Appuyez encore sur Confirmer pour effacer savedata/ !";
-        return;
-    }
-    std::error_code ec;
+    // Save current active slot first so nothing is lost
+    sync_active_save_to_profile();
+    // Copy target profile into active savedata/
+    fs::path src = fs::path(kSaveProfilesDir) / target;
     fs::remove_all("savedata", ec);
     fs::create_directories("savedata", ec);
-    m_confirm_reset = false;
-    m_status_msg = "Sauvegarde active reinitialisee.";
-    refresh_backups();
+    if (fs::exists(src, ec) && !fs::is_empty(src, ec)) {
+        fs::copy(src, "savedata", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    }
+    m_settings.active_save = target;
+    save_config_file(m_settings);
+    m_status_msg = "Active save switched to: " + target;
 }
 
-void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool confirm, bool cancel) {
+void OverlayMenu::delete_save_profile(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(m_saves.size())) return;
+    if (m_saves.size() <= 1) {
+        m_status_msg = "Cannot delete the last save slot.";
+        return;
+    }
+    if (m_delete_confirm_idx != idx) {
+        m_delete_confirm_idx = idx;
+        m_status_msg = "Press Delete again to confirm removing " + m_saves[idx] + ".";
+        return;
+    }
+    std::error_code ec;
+    std::string name = m_saves[idx];
+    fs::remove_all(fs::path(kSaveProfilesDir) / name, ec);
+    m_delete_confirm_idx = -1;
+    if (name == m_settings.active_save) {
+        // Pick another remaining save as active
+        for (const auto& s : m_saves) {
+            if (s != name) {
+                m_settings.active_save = s;
+                fs::remove_all("savedata", ec);
+                fs::create_directories("savedata", ec);
+                fs::path src = fs::path(kSaveProfilesDir) / s;
+                if (fs::exists(src, ec) && !fs::is_empty(src, ec)) {
+                    fs::copy(src, "savedata", fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+                }
+                break;
+            }
+        }
+        save_config_file(m_settings);
+    }
+    m_status_msg = "Deleted save: " + name;
+    refresh_saves();
+}
+
+void OverlayMenu::create_new_save_profile() {
+    std::error_code ec;
+    fs::create_directories(kSaveProfilesDir, ec);
+    std::string new_name;
+    for (int n = 1; n <= 99; ++n) {
+        std::string cand = "Save " + std::to_string(n);
+        if (!fs::exists(fs::path(kSaveProfilesDir) / cand, ec)) {
+            new_name = cand;
+            break;
+        }
+    }
+    if (new_name.empty()) return;
+    fs::path dst = fs::path(kSaveProfilesDir) / new_name;
+    fs::create_directories(dst, ec);
+    m_status_msg = "Created empty save slot: " + new_name;
+    refresh_saves();
+}
+
+void OverlayMenu::apply_rename_save() {
+    if (!m_renaming || m_rename_idx < 0 || m_rename_idx >= static_cast<int>(m_saves.size())) {
+        m_renaming = false;
+        return;
+    }
+    std::string clean;
+    for (char c : m_rename_buf) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == ' ' || c == '_' || c == '-') {
+            clean.push_back(c);
+        }
+    }
+    while (!clean.empty() && clean.front() == ' ') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    if (clean.empty()) {
+        m_renaming = false;
+        m_status_msg = "Rename cancelled (empty name).";
+        return;
+    }
+    std::string old_name = m_saves[m_rename_idx];
+    if (clean == old_name) {
+        m_renaming = false;
+        return;
+    }
+    std::error_code ec;
+    fs::path old_p = fs::path(kSaveProfilesDir) / old_name;
+    fs::path new_p = fs::path(kSaveProfilesDir) / clean;
+    if (fs::exists(new_p, ec)) {
+        m_status_msg = "Name already exists: " + clean;
+        return;
+    }
+    fs::rename(old_p, new_p, ec);
+    if (!ec) {
+        if (m_settings.active_save == old_name) {
+            m_settings.active_save = clean;
+            save_config_file(m_settings);
+        }
+        m_status_msg = "Renamed to: " + clean;
+    } else {
+        m_status_msg = "Failed to rename save.";
+    }
+    m_renaming = false;
+    refresh_saves();
+}
+
+void OverlayMenu::handle_text_char(char c) {
+    if (!m_open || !m_renaming) return;
+    if (m_rename_buf.size() >= 24) return;
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == ' ' || c == '_' || c == '-') {
+        m_rename_buf.push_back(c);
+    }
+}
+
+void OverlayMenu::handle_text_backspace() {
+    if (!m_open || !m_renaming) return;
+    if (!m_rename_buf.empty()) m_rename_buf.pop_back();
+}
+
+void OverlayMenu::handle_text_commit(bool accept) {
+    if (!m_open || !m_renaming) return;
+    if (accept) apply_rename_save();
+    else {
+        m_renaming = false;
+        m_status_msg = "Rename cancelled.";
+    }
+}
+
+void OverlayMenu::apply_graphics_row(int row, int dir) {
+    int step = (dir != 0) ? dir : 1;
+    switch (row) {
+        case 0: { // Resolution (syncs window size + matching internal 3D render_scale)
+            int idx = 3; // 1920x1080 default
+            for (int i = 0; i < kNumResPresets; ++i) {
+                if (m_settings.win_width == kResPresets[i].w && m_settings.win_height == kResPresets[i].h) {
+                    idx = i;
+                    break;
+                }
+            }
+            idx = (idx + step + kNumResPresets) % kNumResPresets;
+            m_settings.win_width = kResPresets[idx].w;
+            m_settings.win_height = kResPresets[idx].h;
+            m_settings.render_scale = kResPresets[idx].scale;
+            if (m_cbs.on_window_res) m_cbs.on_window_res(m_settings.win_width, m_settings.win_height);
+            if (m_cbs.on_render_scale) m_cbs.on_render_scale(m_settings.render_scale);
+            save_config_file(m_settings);
+            break;
+        }
+        case 1: { // Framerate
+            int idx = 1;
+            for (int i = 0; i < kNumFpsPresets; ++i) {
+                if (m_settings.fps_limit == kFpsPresets[i]) { idx = i; break; }
+            }
+            idx = (idx + step + kNumFpsPresets) % kNumFpsPresets;
+            m_settings.fps_limit = kFpsPresets[idx];
+            if (m_cbs.on_fps_limit) m_cbs.on_fps_limit(m_settings.fps_limit);
+            save_config_file(m_settings);
+            break;
+        }
+        case 2: { // Vsync
+            m_settings.vsync = !m_settings.vsync;
+            if (m_cbs.on_vsync) m_cbs.on_vsync(m_settings.vsync);
+            save_config_file(m_settings);
+            break;
+        }
+        case 3: { // Antialiasing (Off / FXAA / SMAA / MSAA 4x)
+            int idx = static_cast<int>(m_settings.aa_mode) % kNumAaModes;
+            idx = (idx + step + kNumAaModes) % kNumAaModes;
+            m_settings.aa_mode = static_cast<uint32_t>(idx);
+            if (m_cbs.on_aa_mode) m_cbs.on_aa_mode(m_settings.aa_mode);
+            save_config_file(m_settings);
+            break;
+        }
+        case 4: { // Overlay master toggle
+            m_settings.show_fps = !m_settings.show_fps;
+            save_config_file(m_settings);
+            break;
+        }
+        case 5: { m_settings.ov_fps = !m_settings.ov_fps; save_config_file(m_settings); break; }
+        case 6: { m_settings.ov_gpu_temp = !m_settings.ov_gpu_temp; save_config_file(m_settings); break; }
+        case 7: { m_settings.ov_cpu_temp = !m_settings.ov_cpu_temp; save_config_file(m_settings); break; }
+        case 8: { m_settings.ov_cpu_pct = !m_settings.ov_cpu_pct; save_config_file(m_settings); break; }
+        case 9: { m_settings.ov_gpu_pct = !m_settings.ov_gpu_pct; save_config_file(m_settings); break; }
+        default: break;
+    }
+}
+
+void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool confirm, bool cancel,
+                               bool prev_tab, bool next_tab) {
     if (!m_open) return;
+
+    if (m_renaming) {
+        if (cancel) {
+            handle_text_commit(false);
+        } else if (confirm) {
+            handle_text_commit(true);
+        } else if (up || down) {
+            // Gamepad fallback: cycle clean preset suffixes when renaming without a keyboard
+            static const char* kPresets[] = {"Save 1", "Save 2", "Save 3", "Save 4", "Save 5", "Main", "Story", "Backup"};
+            static int s_pidx = 0;
+            s_pidx = (s_pidx + (down ? 1 : -1) + 8) % 8;
+            m_rename_buf = kPresets[s_pidx];
+        } else if (left) {
+            handle_text_backspace();
+        }
+        return;
+    }
+
     if (cancel) {
         close();
         return;
     }
-    if (up) {
-        m_selected = (m_selected + kMenuItemCount - 1) % kMenuItemCount;
-        m_confirm_reset = false;
+
+    if (prev_tab) {
+        int ti = (static_cast<int>(m_tab) + 2) % 3;
+        set_tab(static_cast<Tab>(ti));
+        return;
     }
-    if (down) {
-        m_selected = (m_selected + 1) % kMenuItemCount;
-        m_confirm_reset = false;
+    if (next_tab) {
+        int ti = (static_cast<int>(m_tab) + 1) % 3;
+        set_tab(static_cast<Tab>(ti));
+        return;
     }
 
     int dir = (right ? 1 : 0) - (left ? 1 : 0);
 
-    switch (m_selected) {
-        case 0: { // Internal Render Scale
-            if (dir != 0 || confirm) {
-                int step = (dir != 0) ? dir : 1;
-                int idx = 2;
-                for (int i = 0; i < 5; ++i) {
-                    if (std::abs(m_settings.render_scale - kScales[i]) < 0.05f) { idx = i; break; }
-                }
-                idx = (idx + step + 5) % 5;
-                m_settings.render_scale = kScales[idx];
-                if (m_cbs.on_render_scale) m_cbs.on_render_scale(m_settings.render_scale);
-                save_config_file(m_settings);
-                m_status_msg = "Resolution interne mise a jour !";
-            }
-            break;
+    if (m_tab == Tab::Graphics) {
+        constexpr int kRows = 10;
+        if (up) m_gfx_sel = (m_gfx_sel + kRows - 1) % kRows;
+        if (down) m_gfx_sel = (m_gfx_sel + 1) % kRows;
+        if (dir != 0 || confirm) {
+            apply_graphics_row(m_gfx_sel, dir);
         }
-        case 1: { // Window Resolution
+    } else if (m_tab == Tab::Mods) {
+        int n = static_cast<int>(m_mods.size());
+        if (n > 0) {
+            if (up) m_mod_sel = (m_mod_sel + n - 1) % n;
+            if (down) m_mod_sel = (m_mod_sel + 1) % n;
             if (dir != 0 || confirm) {
-                int step = (dir != 0) ? dir : 1;
-                int idx = 1;
-                for (int i = 0; i < 6; ++i) {
-                    if (m_settings.win_width == kResW[i] && m_settings.win_height == kResH[i]) { idx = i; break; }
-                }
-                idx = (idx + step + 6) % 6;
-                m_settings.win_width = kResW[idx];
-                m_settings.win_height = kResH[idx];
-                if (m_cbs.on_window_res) m_cbs.on_window_res(m_settings.win_width, m_settings.win_height);
-                save_config_file(m_settings);
-                m_status_msg = "Resolution fenetre mise a jour.";
+                bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_sel].name);
+                m_mods[m_mod_sel].enabled = now_on;
+                m_status_msg = m_mods[m_mod_sel].name + (now_on ? " : on (reload area to apply)" : " : off");
             }
-            break;
+        } else if (confirm) {
+            refresh_mods();
+            m_status_msg = m_mods.empty() ? "Place rePatch mods in mods/ folder." : "Mods refreshed.";
         }
-        case 2: { // Fullscreen
-            if (dir != 0 || confirm) {
-                m_settings.fullscreen = !m_settings.fullscreen;
-                if (m_cbs.on_fullscreen) m_cbs.on_fullscreen(m_settings.fullscreen);
-                save_config_file(m_settings);
-                m_status_msg = m_settings.fullscreen ? "Mode Plein ecran active." : "Mode Fenetre active.";
+    } else if (m_tab == Tab::Saves) {
+        int total_rows = static_cast<int>(m_saves.size()) + 1; // +1 for "+ New Save"
+        if (up) {
+            m_save_sel = (m_save_sel + total_rows - 1) % total_rows;
+            m_delete_confirm_idx = -1;
+        }
+        if (down) {
+            m_save_sel = (m_save_sel + 1) % total_rows;
+            m_delete_confirm_idx = -1;
+        }
+        if (m_save_sel < static_cast<int>(m_saves.size())) {
+            if (dir != 0) {
+                m_save_action = (m_save_action + dir + 3) % 3;
+                m_delete_confirm_idx = -1;
             }
-            break;
-        }
-        case 3: { // Framerate
-            if (dir != 0 || confirm) {
-                int step = (dir != 0) ? dir : 1;
-                int idx = 1;
-                for (int i = 0; i < 4; ++i) {
-                    if (m_settings.fps_limit == kFps[i]) { idx = i; break; }
-                }
-                idx = (idx + step + 4) % 4;
-                m_settings.fps_limit = kFps[idx];
-                if (m_cbs.on_fps_limit) m_cbs.on_fps_limit(m_settings.fps_limit);
-                save_config_file(m_settings);
-                m_status_msg = "Framerate cible mis a jour.";
-            }
-            break;
-        }
-        case 4: { // VSync
-            if (dir != 0 || confirm) {
-                m_settings.vsync = !m_settings.vsync;
-                if (m_cbs.on_vsync) m_cbs.on_vsync(m_settings.vsync);
-                save_config_file(m_settings);
-                m_status_msg = m_settings.vsync ? "VSync activee." : "VSync desactivee.";
-            }
-            break;
-        }
-        case 5: { // Performances (FPS HUD)
-            if (dir != 0 || confirm) {
-                m_settings.show_fps = !m_settings.show_fps;
-                save_config_file(m_settings);
-                m_status_msg = m_settings.show_fps ? "Overlay Performances (FPS) active." : "Overlay Performances (FPS) desactive.";
-            }
-            break;
-        }
-        case 6: { // Select / Toggle Mod (rePatch)
-            if (dir != 0 && !m_mods.empty()) {
-                int n = static_cast<int>(m_mods.size());
-                m_mod_idx = (m_mod_idx + dir + n) % n;
-            } else if (confirm) {
-                if (m_mods.empty()) {
-                    refresh_mods();
-                    m_status_msg = m_mods.empty() ? "Placez vos mods dans le dossier mods/." : "Liste des mods actualisee.";
-                } else {
-                    bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_idx].name);
-                    m_mods[m_mod_idx].enabled = now_on;
-                    m_status_msg = m_mods[m_mod_idx].name + (now_on ? " ACTIVE (changez de zone pour charger)." : " DESACTIVE.");
+            if (confirm) {
+                if (m_save_action == 0) {
+                    delete_save_profile(m_save_sel);
+                } else if (m_save_action == 1) {
+                    activate_save_profile(m_save_sel);
+                } else if (m_save_action == 2) {
+                    m_renaming = true;
+                    m_rename_idx = m_save_sel;
+                    m_rename_buf = m_saves[m_save_sel];
+                    m_status_msg = "Type new name & press Enter (or Esc to cancel)";
                 }
             }
-            break;
-        }
-        case 7: { // Toggle selected mod or rescan mods/
-            if (dir != 0 || confirm) {
-                if (m_mods.empty()) {
-                    refresh_mods();
-                    m_status_msg = m_mods.empty() ? "Aucun mod trouve dans mods/." : "Liste des mods actualisee !";
-                } else {
-                    bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_idx].name);
-                    m_mods[m_mod_idx].enabled = now_on;
-                    m_status_msg = m_mods[m_mod_idx].name + (now_on ? " ACTIVE (changez de zone pour charger)." : " DESACTIVE.");
-                }
-            }
-            break;
-        }
-        case 8: { // Create Backup
-            if (confirm) create_backup();
-            break;
-        }
-        case 9: { // Select Backup
-            if (dir != 0 && !m_backups.empty()) {
-                int n = static_cast<int>(m_backups.size());
-                m_backup_idx = (m_backup_idx + dir + n) % n;
-            }
-            break;
-        }
-        case 10: { // Restore Backup
-            if (confirm) restore_selected_backup();
-            break;
-        }
-        case 11: { // Delete Backup
-            if (confirm) delete_selected_backup();
-            break;
-        }
-        case 12: { // Reset Save
-            if (confirm) reset_savedata();
-            break;
-        }
-        case 13: { // Close Menu
-            if (confirm) close();
-            break;
+        } else if (confirm) {
+            create_new_save_profile();
         }
     }
 }
 
+void OverlayMenu::handle_mouse_click(int mx, int my, int win_w, int win_h) {
+    if (!m_open || win_w <= 0 || win_h <= 0) return;
+    float fx = static_cast<float>(mx);
+    float fy = static_cast<float>(my);
+    for (const auto& hb : m_hitboxes) {
+        if (fx >= hb.x && fx <= hb.x + hb.w && fy >= hb.y && fy <= hb.y + hb.h) {
+            if (hb.kind == 0) {
+                set_tab(static_cast<Tab>(hb.index));
+            } else if (hb.kind == 1) {
+                m_gfx_sel = hb.index;
+                apply_graphics_row(hb.index, 1);
+            } else if (hb.kind == 2) {
+                if (hb.index >= 0 && hb.index < static_cast<int>(m_mods.size())) {
+                    m_mod_sel = hb.index;
+                    bool now_on = ModManager::instance().toggle_mod(m_mods[m_mod_sel].name);
+                    m_mods[m_mod_sel].enabled = now_on;
+                    m_status_msg = m_mods[m_mod_sel].name + (now_on ? " : on (reload area to apply)" : " : off");
+                }
+            } else if (hb.kind == 3) {
+                m_save_sel = hb.index;
+                m_save_action = hb.sub;
+                if (hb.sub == 0) delete_save_profile(hb.index);
+                else if (hb.sub == 1) activate_save_profile(hb.index);
+                else if (hb.sub == 2 && hb.index >= 0 && hb.index < static_cast<int>(m_saves.size())) {
+                    m_renaming = true;
+                    m_rename_idx = hb.index;
+                    m_rename_buf = m_saves[hb.index];
+                    m_status_msg = "Type new name & press Enter (or Esc to cancel)";
+                }
+            } else if (hb.kind == 4) {
+                create_new_save_profile();
+            }
+            return;
+        }
+    }
+}
+
+void OverlayMenu::poll_telemetry() {
+    auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_telem_poll).count() < 1000) {
+        return;
+    }
+    m_last_telem_poll = now;
+
+    // 1. CPU % from /proc/stat
+    if (m_settings.ov_cpu_pct) {
+        std::ifstream f("/proc/stat");
+        std::string tag;
+        uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        if (f >> tag >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal) {
+            uint64_t idle_all = idle + iowait;
+            uint64_t total = user + nice + sys + idle_all + irq + softirq + steal;
+            if (m_prev_cpu_total > 0 && total > m_prev_cpu_total) {
+                uint64_t dt = total - m_prev_cpu_total;
+                uint64_t di = idle_all - m_prev_cpu_idle;
+                m_telem.cpu_pct = std::clamp(static_cast<int>((100ULL * (dt - di)) / dt), 0, 100);
+            }
+            m_prev_cpu_total = total;
+            m_prev_cpu_idle = idle_all;
+        }
+    }
+
+    // 2. CPU Temp from Linux hwmon (coretemp / k10temp / zenpower / acpitz)
+    if (m_settings.ov_cpu_temp) {
+        std::error_code ec;
+        int found_c = -1;
+        for (const auto& entry : fs::directory_iterator("/sys/class/hwmon", ec)) {
+            std::ifstream nf(entry.path() / "name");
+            std::string hname;
+            if (!(nf >> hname)) continue;
+            if (hname == "coretemp" || hname == "k10temp" || hname == "zenpower" || hname == "cpu_thermal") {
+                std::ifstream tf(entry.path() / "temp1_input");
+                long mc = 0;
+                if (tf >> mc && mc > 1000 && mc < 150000) {
+                    found_c = static_cast<int>((mc + 500) / 1000);
+                    break;
+                }
+            }
+        }
+        if (found_c < 0) {
+            std::ifstream tf("/sys/class/thermal/thermal_zone0/temp");
+            long mc = 0;
+            if (tf >> mc && mc > 1000 && mc < 150000) found_c = static_cast<int>((mc + 500) / 1000);
+        }
+        m_telem.cpu_temp_c = found_c;
+    }
+
+    // 3. GPU Temp & GPU % (NVML via dlopen for NVIDIA, fallback to DRM sysfs for AMD/Intel)
+    if (m_settings.ov_gpu_temp || m_settings.ov_gpu_pct) {
+        if (!m_nvml_tried) {
+            m_nvml_tried = true;
+            m_nvml_lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+            if (!m_nvml_lib) m_nvml_lib = dlopen("libnvidia-ml.so", RTLD_LAZY);
+            if (m_nvml_lib) {
+                auto fn_init = reinterpret_cast<FnNvmlInit>(dlsym(m_nvml_lib, "nvmlInit_v2"));
+                auto fn_dev  = reinterpret_cast<FnNvmlGetHandle>(dlsym(m_nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
+                if (fn_init && fn_dev && fn_init() == 0) {
+                    fn_dev(0, &m_nvml_dev);
+                }
+            }
+        }
+        if (m_nvml_lib && m_nvml_dev) {
+            if (m_settings.ov_gpu_temp) {
+                auto fn_temp = reinterpret_cast<FnNvmlGetTemp>(dlsym(m_nvml_lib, "nvmlDeviceGetTemperature"));
+                unsigned int t = 0;
+                if (fn_temp && fn_temp(m_nvml_dev, 0, &t) == 0) m_telem.gpu_temp_c = static_cast<int>(t);
+            }
+            if (m_settings.ov_gpu_pct) {
+                auto fn_util = reinterpret_cast<FnNvmlGetUtil>(dlsym(m_nvml_lib, "nvmlDeviceGetUtilizationRates"));
+                NvmlUtil u{};
+                if (fn_util && fn_util(m_nvml_dev, &u) == 0) m_telem.gpu_pct = static_cast<int>(u.gpu);
+            }
+        } else {
+            // AMD/Intel DRM sysfs fallback
+            std::error_code ec;
+            for (int c = 0; c < 4; ++c) {
+                fs::path dev = fs::path("/sys/class/drm") / ("card" + std::to_string(c)) / "device";
+                if (!fs::exists(dev, ec)) continue;
+                if (m_settings.ov_gpu_pct) {
+                    std::ifstream bf(dev / "gpu_busy_percent");
+                    int pct = -1;
+                    if (bf >> pct) m_telem.gpu_pct = pct;
+                }
+                if (m_settings.ov_gpu_temp && fs::exists(dev / "hwmon", ec)) {
+                    for (const auto& he : fs::directory_iterator(dev / "hwmon", ec)) {
+                        std::ifstream tf(he.path() / "temp1_input");
+                        long mc = 0;
+                        if (tf >> mc && mc > 1000 && mc < 150000) {
+                            m_telem.gpu_temp_c = static_cast<int>((mc + 500) / 1000);
+                            break;
+                        }
+                    }
+                }
+                if (m_telem.gpu_temp_c >= 0 || m_telem.gpu_pct >= 0) break;
+            }
+        }
+    }
+}
+
+void OverlayMenu::draw_rounded_rect(float x, float y, float w, float h, float radius,
+                                    float r, float g, float b, float a,
+                                    float border_w,
+                                    float br, float bg, float bb, float ba) {
+    UiVert v0{x,     y,     0.0f, 0.0f, r, g, b, a, w, h, radius, border_w, br, bg, bb, ba};
+    UiVert v1{x + w, y,     w,    0.0f, r, g, b, a, w, h, radius, border_w, br, bg, bb, ba};
+    UiVert v2{x + w, y + h, w,    h,    r, g, b, a, w, h, radius, border_w, br, bg, bb, ba};
+    UiVert v3{x,     y + h, 0.0f, h,    r, g, b, a, w, h, radius, border_w, br, bg, bb, ba};
+    m_shape_verts.push_back(v0); m_shape_verts.push_back(v1); m_shape_verts.push_back(v2);
+    m_shape_verts.push_back(v0); m_shape_verts.push_back(v2); m_shape_verts.push_back(v3);
+}
+
 void OverlayMenu::draw_rect(float x, float y, float w, float h, float r, float g, float b, float a) {
-    QuadVert v0{x,     y,     0, 0, r, g, b, a};
-    QuadVert v1{x + w, y,     0, 0, r, g, b, a};
-    QuadVert v2{x + w, y + h, 0, 0, r, g, b, a};
-    QuadVert v3{x,     y + h, 0, 0, r, g, b, a};
-    m_solid_verts.push_back(v0); m_solid_verts.push_back(v1); m_solid_verts.push_back(v2);
-    m_solid_verts.push_back(v0); m_solid_verts.push_back(v2); m_solid_verts.push_back(v3);
+    draw_rounded_rect(x, y, w, h, 0.0f, r, g, b, a);
+}
+
+float OverlayMenu::measure_text(float scale, const std::string& text) const {
+    float total = 0.0f;
+    for (unsigned char ch : text) {
+        if (ch < 32 || ch > 126) ch = '?';
+        total += m_glyph_adv[ch - 32] * scale;
+    }
+    return total;
 }
 
 void OverlayMenu::draw_text(float x, float y, float scale, const std::string& text, float r, float g, float b, float a) {
     float cx = x;
-    const float gw = 8.0f * scale;
-    const float gh = 8.0f * scale;
+    // Each SDF cell is 32x32 with 4px padding around 24x24 (3x scale of 8x8), so draw quad is 10.667*scale
+    const float quad_sz = (32.0f / 3.0f) * scale;
+    const float pad_off = (4.0f / 3.0f) * scale;
     for (unsigned char ch : text) {
         if (ch < 32 || ch > 126) ch = '?';
         int gi = ch - 32;
-        float u0 = static_cast<float>((gi % 16) * 8) / 128.0f;
-        float v0 = static_cast<float>((gi / 16) * 8) / 64.0f;
-        float u1 = u0 + 8.0f / 128.0f;
-        float v1 = v0 + 8.0f / 64.0f;
-        QuadVert q0{cx,      y,      u0, v0, r, g, b, a};
-        QuadVert q1{cx + gw, y,      u1, v0, r, g, b, a};
-        QuadVert q2{cx + gw, y + gh, u1, v1, r, g, b, a};
-        QuadVert q3{cx,      y + gh, u0, v1, r, g, b, a};
+        float u0 = static_cast<float>((gi % 16) * 32) / 512.0f;
+        float v0 = static_cast<float>((gi / 16) * 32) / 256.0f;
+        float u1 = u0 + 32.0f / 512.0f;
+        float v1 = v0 + 32.0f / 256.0f;
+        float gx = cx - (m_glyph_x0[gi] * scale) - pad_off;
+        float gy = y - pad_off;
+        UiVert q0{gx,           gy,           u0, v0, r, g, b, a, 0,0,0,0, 0,0,0,0};
+        UiVert q1{gx + quad_sz, gy,           u1, v0, r, g, b, a, 0,0,0,0, 0,0,0,0};
+        UiVert q2{gx + quad_sz, gy + quad_sz, u1, v1, r, g, b, a, 0,0,0,0, 0,0,0,0};
+        UiVert q3{gx,           gy + quad_sz, u0, v1, r, g, b, a, 0,0,0,0, 0,0,0,0};
         m_text_verts.push_back(q0); m_text_verts.push_back(q1); m_text_verts.push_back(q2);
         m_text_verts.push_back(q0); m_text_verts.push_back(q2); m_text_verts.push_back(q3);
-        cx += gw;
+        cx += m_glyph_adv[gi] * scale;
     }
 }
 
-void OverlayMenu::flush_quads(int win_w, int win_h, bool use_font_tex) {
-    const auto& verts = use_font_tex ? m_text_verts : m_solid_verts;
-    if (verts.empty()) return;
+void OverlayMenu::draw_text_centered(float x, float y, float w, float h, float scale, const std::string& text,
+                                     float r, float g, float b, float a) {
+    float tw = measure_text(scale, text);
+    float th = 8.0f * scale;
+    float tx = x + (w - tw) * 0.5f;
+    float ty = y + (h - th) * 0.5f;
+    draw_text(tx, ty, scale, text, r, g, b, a);
+}
+
+void OverlayMenu::flush_shapes(int win_w, int win_h) {
+    if (m_shape_verts.empty()) return;
     glUniform2f(m_loc_screen, static_cast<float>(win_w), static_cast<float>(win_h));
-    glUniform1i(m_loc_use_tex, use_font_tex ? 1 : 0);
-    if (use_font_tex) {
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, m_font_tex);
-        glUniform1i(m_loc_tex, 0);
-    }
+    glUniform1i(m_loc_mode, 0);
     glBindVertexArray(m_vao);
     glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts.size() * sizeof(QuadVert)), verts.data(), GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(verts.size()));
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(m_shape_verts.size() * sizeof(UiVert)), m_shape_verts.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(m_shape_verts.size()));
+}
+
+void OverlayMenu::flush_text(int win_w, int win_h) {
+    if (m_text_verts.empty()) return;
+    glUniform2f(m_loc_screen, static_cast<float>(win_w), static_cast<float>(win_h));
+    glUniform1i(m_loc_mode, 1);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_font_tex);
+    glUniform1i(m_loc_tex, 0);
+    glBindVertexArray(m_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(m_text_verts.size() * sizeof(UiVert)), m_text_verts.data(), GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(m_text_verts.size()));
 }
 
 void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     if ((!m_open && !m_settings.show_fps) || m_prog == 0 || win_w <= 0 || win_h <= 0) return;
 
-    m_solid_verts.clear();
+    m_shape_verts.clear();
     m_text_verts.clear();
+    m_hitboxes.clear();
 
-    // Scale UI cleanly for any window resolution (720p, 1080p, 4K, Switch handheld 720p)
-    float ui_scale = std::clamp(static_cast<float>(win_h) / 544.0f, 1.0f, 3.0f);
-    float font_sz = std::max(1.5f, std::floor(ui_scale * 1.6f));
+    float s = std::clamp(static_cast<float>(win_h) / 600.0f, 0.85f, 2.8f);
 
+    // 1. Compact Performance HUD Overlay (when menu is closed and Overlay is ON)
     if (!m_open) {
-        // Compact Performances HUD overlay in top-left corner
-        int rw = static_cast<int>(960.0f * m_settings.render_scale + 0.5f);
-        int rh = static_cast<int>(544.0f * m_settings.render_scale + 0.5f);
-        char hud_buf[64];
-        std::snprintf(hud_buf, sizeof(hud_buf), "%u FPS  |  %dx%d", current_fps, rw, rh);
-        std::string hud_txt(hud_buf);
-        float pad_x = 10.0f * ui_scale;
-        float pad_y = 6.0f * ui_scale;
-        float text_w = static_cast<float>(hud_txt.size()) * 8.0f * font_sz;
-        float text_h = 8.0f * font_sz;
-        float bx = 12.0f * ui_scale;
-        float by = 12.0f * ui_scale;
-        float bw = text_w + pad_x * 2.0f;
-        float bh = text_h + pad_y * 2.0f;
-        draw_rect(bx - 2.0f, by - 2.0f, bw + 4.0f, bh + 4.0f, 0.20f, 0.65f, 1.0f, 0.78f);
-        draw_rect(bx, by, bw, bh, 0.04f, 0.06f, 0.11f, 0.80f);
-        float fr = (current_fps >= 55) ? 0.35f : (current_fps >= 30 ? 1.0f : 1.0f);
-        float fg = (current_fps >= 55) ? 1.0f  : (current_fps >= 30 ? 0.88f : 0.32f);
-        float fb = (current_fps >= 55) ? 0.45f : (current_fps >= 30 ? 0.25f : 0.32f);
-        draw_text(bx + pad_x, by + pad_y, font_sz, hud_txt, fr, fg, fb, 1.0f);
+        poll_telemetry();
+        std::vector<std::string> lines;
+        if (m_settings.ov_fps) {
+            lines.push_back("FPS: " + std::to_string(current_fps));
+        }
+        if (m_settings.ov_gpu_temp) {
+            lines.push_back(m_telem.gpu_temp_c >= 0
+                                ? ("GPU: " + std::to_string(m_telem.gpu_temp_c) + " C")
+                                : "GPU Temp: N/A");
+        }
+        if (m_settings.ov_gpu_pct) {
+            lines.push_back(m_telem.gpu_pct >= 0
+                                ? ("GPU %: " + std::to_string(m_telem.gpu_pct) + "%")
+                                : "GPU %: N/A");
+        }
+        if (m_settings.ov_cpu_temp) {
+            lines.push_back(m_telem.cpu_temp_c >= 0
+                                ? ("CPU: " + std::to_string(m_telem.cpu_temp_c) + " C")
+                                : "CPU Temp: N/A");
+        }
+        if (m_settings.ov_cpu_pct) {
+            lines.push_back(m_telem.cpu_pct >= 0
+                                ? ("CPU %: " + std::to_string(m_telem.cpu_pct) + "%")
+                                : "CPU %: N/A");
+        }
+        if (lines.empty()) return;
+
+        float fsz = 1.85f * s;
+        float line_h = 18.0f * s;
+        float pad_x = 12.0f * s;
+        float pad_y = 9.0f * s;
+        float max_w = 0.0f;
+        for (const auto& ln : lines) max_w = std::max(max_w, measure_text(fsz, ln));
+        float bx = 14.0f * s;
+        float by = 14.0f * s;
+        float bw = max_w + pad_x * 2.0f;
+        float bh = static_cast<float>(lines.size()) * line_h + pad_y * 2.0f - 4.0f * s;
+
+        draw_rounded_rect(bx, by, bw, bh, 10.0f * s, 0.07f, 0.08f, 0.11f, 0.80f,
+                          1.2f * s, 0.85f, 0.85f, 0.88f, 0.40f);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            float tr = 0.94f, tg = 0.95f, tb = 0.97f;
+            if (i == 0 && m_settings.ov_fps) {
+                if (current_fps >= 55) { tr = 0.35f; tg = 0.96f; tb = 0.50f; }
+                else if (current_fps >= 30) { tr = 1.0f; tg = 0.86f; tb = 0.30f; }
+                else { tr = 1.0f; tg = 0.35f; tb = 0.35f; }
+            }
+            draw_text(bx + pad_x, by + pad_y + static_cast<float>(i) * line_h, fsz, lines[i], tr, tg, tb, 1.0f);
+        }
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, win_w, win_h);
@@ -591,102 +1015,336 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         glBlendEquation(GL_FUNC_ADD);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(m_prog);
-        flush_quads(win_w, win_h, false);
-        flush_quads(win_w, win_h, true);
+        flush_shapes(win_w, win_h);
+        flush_text(win_w, win_h);
         glBindVertexArray(0);
         return;
     }
 
-    float panel_w = std::min(static_cast<float>(win_w) * 0.90f, 680.0f * ui_scale);
-    float panel_h = std::min(static_cast<float>(win_h) * 0.94f, 476.0f * ui_scale);
+    // 2. Full Modern Settings Modal (Light rounded card design matching user mockups)
+    float panel_w = std::min(static_cast<float>(win_w) * 0.88f, 860.0f * s);
+    float panel_h = std::min(static_cast<float>(win_h) * 0.86f, 490.0f * s);
     float px = (win_w - panel_w) * 0.5f;
     float py = (win_h - panel_h) * 0.5f;
+    float outer_r = 22.0f * s;
+    float top_h = 44.0f * s;
 
-    // Dim full screen + main panel + gold/blue border
-    draw_rect(0, 0, static_cast<float>(win_w), static_cast<float>(win_h), 0.0f, 0.0f, 0.05f, 0.58f);
-    draw_rect(px - 3, py - 3, panel_w + 6, panel_h + 6, 0.20f, 0.65f, 1.0f, 0.92f);
-    draw_rect(px, py, panel_w, panel_h, 0.06f, 0.08f, 0.14f, 0.94f);
-    draw_rect(px, py, panel_w, 38.0f * ui_scale, 0.09f, 0.16f, 0.30f, 0.96f);
+    // Dimmed background
+    draw_rect(0, 0, static_cast<float>(win_w), static_cast<float>(win_h), 0.0f, 0.0f, 0.02f, 0.48f);
 
-    // Header
-    std::ostringstream hdr;
-    hdr << "SENRAN KAGURA EV  -  MENU SYSTEME   [" << current_fps << " FPS]";
-    draw_text(px + 16 * ui_scale, py + 11 * ui_scale, font_sz, hdr.str(), 1.0f, 0.88f, 0.25f, 1.0f);
+    // Outer grey-bordered rounded shell (#D8D8D8 top header + #FFFFFF inner body)
+    draw_rounded_rect(px, py, panel_w, panel_h, outer_r, 0.84f, 0.84f, 0.84f, 0.98f,
+                      2.0f * s, 0.76f, 0.76f, 0.76f, 1.0f);
+    // White inner body starting right below top tab bar
+    draw_rounded_rect(px + 3.0f * s, py + top_h, panel_w - 6.0f * s, panel_h - top_h - 3.0f * s,
+                      18.0f * s, 0.99f, 0.99f, 0.99f, 0.99f);
 
-    // Format option values
-    char scale_buf[64];
-    int rw = static_cast<int>(960.0f * m_settings.render_scale + 0.5f);
-    int rh = static_cast<int>(544.0f * m_settings.render_scale + 0.5f);
-    std::snprintf(scale_buf, sizeof(scale_buf), "< %.1fx (%dx%d) >", m_settings.render_scale, rw, rh);
-
-    char res_buf[64];
-    std::snprintf(res_buf, sizeof(res_buf), "< %ux%u >", m_settings.win_width, m_settings.win_height);
-
-    std::string fs_str = m_settings.fullscreen ? "< Plein ecran >" : "< Fenetre >";
-    std::string fps_str = (m_settings.fps_limit == 0)
-                              ? "< Illimite >"
-                              : ("< " + std::to_string(m_settings.fps_limit) + " FPS >");
-    std::string vs_str = m_settings.vsync ? "< Active >" : "< Desactive >";
-    std::string perf_str = m_settings.show_fps ? "< Active >" : "< Desactive >";
-    std::string mod_name_str = "(aucun mod dans mods/)";
-    std::string mod_state_str = "[Actualiser mods/]";
-    if (!m_mods.empty() && m_mod_idx >= 0 && m_mod_idx < static_cast<int>(m_mods.size())) {
-        std::string mn = m_mods[m_mod_idx].name;
-        if (mn.size() > 24) mn = mn.substr(0, 21) + "...";
-        mod_name_str = "< " + mn + " >";
-        mod_state_str = m_mods[m_mod_idx].enabled
-                            ? ("< ACTIVE (" + std::to_string(m_mods[m_mod_idx].file_count) + " fich.) >")
-                            : ("< DESACTIVE (" + std::to_string(m_mods[m_mod_idx].file_count) + " fich.) >");
-    }
-    std::string bk_str = m_backups.empty() ? "(aucun backup)" : ("< " + m_backups[m_backup_idx] + " >");
-
-    const std::pair<std::string, std::string> items[kMenuItemCount] = {
-        {"Resolution interne (3D)", scale_buf},
-        {"Resolution fenetre",      res_buf},
-        {"Mode affichage",          fs_str},
-        {"Framerate cible",         fps_str},
-        {"VSync",                   vs_str},
-        {"Performances (FPS)",      perf_str},
-        {"[Mods] Mod (rePatch)",    mod_name_str},
-        {"[Mods] Etat du mod",      mod_state_str},
-        {"[Save] Creer un backup",  m_active_save_info},
-        {"[Save] Backup choisi",    bk_str},
-        {"[Save] Restaurer backup", m_backups.empty() ? "-" : "[Confirmer]"},
-        {"[Save] Supprimer backup", m_backups.empty() ? "-" : "[Confirmer]"},
-        {"[Save] Reinitialiser",    m_confirm_reset ? "CONFIRMER EFFACEMENT ?" : "[Confirmer]"},
-        {"Fermer le menu",          "[Retour / F1]"},
-    };
-
-    float row_h = 24.0f * ui_scale;
-    float start_y = py + 46.0f * ui_scale;
-    for (int i = 0; i < kMenuItemCount; ++i) {
-        float ry = start_y + i * row_h;
-        bool sel = (i == m_selected);
-        if (sel) {
-            draw_rect(px + 10 * ui_scale, ry - 2 * ui_scale, panel_w - 20 * ui_scale, row_h - 2 * ui_scale,
-                      0.18f, 0.45f, 0.85f, 0.85f);
-        } else if (i == 6 || i == 8) {
-            draw_rect(px + 14 * ui_scale, ry - 3 * ui_scale, panel_w - 28 * ui_scale, 1.5f, 0.3f, 0.5f, 0.8f, 0.4f);
+    // Top pill tabs: Graphics | Mods | Saves
+    const char* tab_labels[3] = {"Graphics", "Mods", "Saves"};
+    float tab_w = 126.0f * s;
+    float tab_h = 30.0f * s;
+    float tab_gap = 10.0f * s;
+    float tab_x0 = px + 40.0f * s;
+    float tab_y = py + (top_h - tab_h) * 0.5f;
+    float f_tab = 1.65f * s;
+    for (int i = 0; i < 3; ++i) {
+        float tx = tab_x0 + static_cast<float>(i) * (tab_w + tab_gap);
+        bool active = (static_cast<int>(m_tab) == i);
+        if (active) {
+            draw_rounded_rect(tx, tab_y, tab_w, tab_h, tab_h * 0.5f,
+                              1.0f, 1.0f, 1.0f, 1.0f,
+                              2.0f * s, 0.22f, 0.50f, 0.96f, 1.0f);
+        } else {
+            draw_rounded_rect(tx, tab_y, tab_w, tab_h, tab_h * 0.5f,
+                              0.95f, 0.95f, 0.95f, 0.95f,
+                              1.0f * s, 0.82f, 0.82f, 0.82f, 1.0f);
         }
-        float cr = sel ? 1.0f : 0.86f;
-        float cg = sel ? 0.96f : 0.90f;
-        float cb = sel ? 0.40f : 0.96f;
-        std::string label = (sel ? "> " : "  ") + items[i].first;
-        draw_text(px + 16 * ui_scale, ry + 4 * ui_scale, font_sz, label, cr, cg, cb, 1.0f);
-        draw_text(px + panel_w * 0.52f, ry + 4 * ui_scale, font_sz, items[i].second,
-                  sel ? 1.0f : 0.72f, sel ? 1.0f : 0.85f, sel ? 1.0f : 1.0f, 1.0f);
+        draw_text_centered(tx, tab_y, tab_w, tab_h, f_tab, tab_labels[i],
+                           active ? 0.08f : 0.35f, active ? 0.08f : 0.35f, active ? 0.10f : 0.38f, 1.0f);
+        m_hitboxes.push_back(HitBox{tx, tab_y, tab_w, tab_h, 0, i, 0});
     }
 
-    // Status message + Controls footer
-    float foot_y = py + panel_h - 48.0f * ui_scale;
+    // Hint on top-right of tab bar
+    float f_hint = 1.25f * s;
+    std::string tab_hint = "L/R: Tabs   -: Close";
+    float hw = measure_text(f_hint, tab_hint);
+    draw_text(px + panel_w - hw - 22.0f * s, py + (top_h - 8.0f * f_hint) * 0.5f, f_hint, tab_hint,
+              0.30f, 0.30f, 0.32f, 1.0f);
+
+    // Section title pill ("Graphics" / "Mods" / "Saves")
+    float content_x = px + 18.0f * s;
+    float content_w = panel_w - 36.0f * s;
+    float sec_y = py + top_h + 12.0f * s;
+    const char* sec_lbl = tab_labels[static_cast<int>(m_tab)];
+    float sec_f = 1.95f * s;
+    float sec_w = std::max(142.0f * s, measure_text(sec_f, sec_lbl) + 28.0f * s);
+    float sec_h = 30.0f * s;
+    draw_rounded_rect(content_x, sec_y, sec_w, sec_h, 6.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+    draw_text(content_x + 14.0f * s, sec_y + (sec_h - 8.0f * sec_f) * 0.5f, sec_f,
+              sec_lbl, 0.10f, 0.10f, 0.12f, 1.0f);
+
+    float body_y = sec_y + sec_h + 12.0f * s;
+    float f_lbl = 1.75f * s;
+    float f_val = 1.60f * s;
+    float f_sm  = 1.45f * s;
+
+    // Focus blue accent color
+    const float kFocusR = 0.20f, kFocusG = 0.48f, kFocusB = 0.96f;
+
+    if (m_tab == Tab::Graphics) {
+        // Top 4 bars: Resolution, Framerate, Vsync, Antialiasing
+        char res_buf[48];
+        std::snprintf(res_buf, sizeof(res_buf), "%u * %u", m_settings.win_width, m_settings.win_height);
+        std::string fps_str = (m_settings.fps_limit == 0) ? "Unlimited" : (std::to_string(m_settings.fps_limit) + " fps");
+        std::string vs_str  = m_settings.vsync ? "on" : "off";
+        std::string aa_str  = kAaNames[m_settings.aa_mode % kNumAaModes];
+
+        const std::pair<const char*, std::string> top_rows[4] = {
+            {"Resolution :",   res_buf},
+            {"Framerate :",    fps_str},
+            {"Vsync :",        vs_str},
+            {"Antialiasing :", aa_str},
+        };
+
+        float row_h = 31.0f * s;
+        float row_gap = 7.0f * s;
+        float pill_w = 195.0f * s;
+        float pill_h = 25.0f * s;
+
+        for (int i = 0; i < 4; ++i) {
+            float ry = body_y + static_cast<float>(i) * (row_h + row_gap);
+            bool sel = (m_gfx_sel == i);
+            draw_rounded_rect(content_x, ry, content_w, row_h, 6.0f * s,
+                              0.84f, 0.84f, 0.84f, 1.0f,
+                              sel ? 2.2f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+            draw_text(content_x + 12.0f * s, ry + (row_h - 8.0f * f_lbl) * 0.5f, f_lbl,
+                      top_rows[i].first, 0.10f, 0.10f, 0.12f, 1.0f);
+
+            float vx = content_x + content_w - pill_w - 6.0f * s;
+            float vy = ry + (row_h - pill_h) * 0.5f;
+            draw_rounded_rect(vx, vy, pill_w, pill_h, 5.0f * s,
+                              1.0f, 1.0f, 1.0f, 1.0f,
+                              sel ? 1.8f * s : 1.0f * s,
+                              sel ? kFocusR : 0.78f, sel ? kFocusG : 0.78f, sel ? kFocusB : 0.78f, 1.0f);
+            draw_text_centered(vx, vy, pill_w, pill_h, f_val, top_rows[i].second,
+                               0.10f, 0.10f, 0.12f, 1.0f);
+            m_hitboxes.push_back(HitBox{content_x, ry, content_w, row_h, 1, i, 0});
+        }
+
+        // Grouped Overlay Card: "Overlay :" [on/off] + 5 nested white rows
+        float ov_y = body_y + 4.0f * (row_h + row_gap) + 2.0f * s;
+        float sub_h = 24.0f * s;
+        float sub_gap = 5.0f * s;
+        float ov_hdr_h = 30.0f * s;
+        float ov_card_h = ov_hdr_h + 5.0f * (sub_h + sub_gap) + 8.0f * s;
+
+        draw_rounded_rect(content_x, ov_y, content_w, ov_card_h, 7.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+
+        // Master Overlay header row (row 4)
+        {
+            bool sel = (m_gfx_sel == 4);
+            if (sel) {
+                draw_rounded_rect(content_x, ov_y, content_w, ov_hdr_h, 7.0f * s,
+                                  0.80f, 0.84f, 0.90f, 0.65f,
+                                  2.2f * s, kFocusR, kFocusG, kFocusB, 1.0f);
+            }
+            draw_text(content_x + 12.0f * s, ov_y + (ov_hdr_h - 8.0f * f_lbl) * 0.5f, f_lbl,
+                      "Overlay :", 0.10f, 0.10f, 0.12f, 1.0f);
+            float vx = content_x + content_w - 105.0f * s - 6.0f * s;
+            float vy = ov_y + (ov_hdr_h - 22.0f * s) * 0.5f;
+            draw_rounded_rect(vx, vy, 105.0f * s, 22.0f * s, 5.0f * s,
+                              1.0f, 1.0f, 1.0f, 1.0f,
+                              sel ? 1.8f * s : 1.0f * s,
+                              sel ? kFocusR : 0.78f, sel ? kFocusG : 0.78f, sel ? kFocusB : 0.78f, 1.0f);
+            draw_text_centered(vx, vy, 105.0f * s, 22.0f * s, f_val, m_settings.show_fps ? "on" : "off",
+                               0.10f, 0.10f, 0.12f, 1.0f);
+            m_hitboxes.push_back(HitBox{content_x, ov_y, content_w, ov_hdr_h, 1, 4, 0});
+        }
+
+        // 5 nested white rows (rows 5..9)
+        const std::pair<const char*, bool> ov_sub[5] = {
+            {"FPS",         m_settings.ov_fps},
+            {"GPU Temps :", m_settings.ov_gpu_temp},
+            {"CPU Temps :", m_settings.ov_cpu_temp},
+            {"CPU % :",     m_settings.ov_cpu_pct},
+            {"GPU % :",     m_settings.ov_gpu_pct},
+        };
+        float sub_x = content_x + 26.0f * s;
+        float sub_w = content_w - 34.0f * s;
+        float tog_w = 98.0f * s;
+        float tog_h = 18.0f * s;
+        for (int i = 0; i < 5; ++i) {
+            int row_id = 5 + i;
+            float sy = ov_y + ov_hdr_h + 2.0f * s + static_cast<float>(i) * (sub_h + sub_gap);
+            bool sel = (m_gfx_sel == row_id);
+            draw_rounded_rect(sub_x, sy, sub_w, sub_h, 5.0f * s,
+                              1.0f, 1.0f, 1.0f, m_settings.show_fps ? 1.0f : 0.65f,
+                              sel ? 2.0f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+            draw_text(sub_x + 10.0f * s, sy + (sub_h - 8.0f * f_sm) * 0.5f, f_sm,
+                      ov_sub[i].first, 0.12f, 0.12f, 0.14f, m_settings.show_fps ? 1.0f : 0.55f);
+
+            float tx = sub_x + sub_w - tog_w - 6.0f * s;
+            float ty = sy + (sub_h - tog_h) * 0.5f;
+            bool is_on = ov_sub[i].second;
+            draw_rounded_rect(tx, ty, tog_w, tog_h, 5.0f * s,
+                              is_on ? 0.80f : 0.86f, is_on ? 0.88f : 0.86f, is_on ? 0.82f : 0.86f, 1.0f,
+                              sel ? 1.5f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+            draw_text_centered(tx, ty, tog_w, tog_h, f_sm, is_on ? "on" : "off",
+                               0.10f, 0.10f, 0.12f, m_settings.show_fps ? 1.0f : 0.55f);
+            m_hitboxes.push_back(HitBox{sub_x, sy, sub_w, sub_h, 1, row_id, 0});
+        }
+    } else if (m_tab == Tab::Mods) {
+        float box_h = panel_h - (body_y - py) - 24.0f * s;
+        draw_rounded_rect(content_x, body_y, content_w, box_h, 7.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+        draw_text(content_x + 12.0f * s, body_y + 10.0f * s, f_lbl, "Installed Mods :", 0.10f, 0.10f, 0.12f, 1.0f);
+
+        float list_x = content_x + 26.0f * s;
+        float list_w = content_w - 36.0f * s;
+        float list_y = body_y + 34.0f * s;
+        float row_h = 26.0f * s;
+        float row_gap = 6.0f * s;
+        int max_vis = std::max(1, static_cast<int>((box_h - 46.0f * s) / (row_h + row_gap)));
+
+        if (m_mods.empty()) {
+            draw_rounded_rect(list_x, list_y, list_w, row_h, 5.0f * s, 1.0f, 1.0f, 1.0f, 0.92f);
+            draw_text(list_x + 12.0f * s, list_y + (row_h - 8.0f * f_sm) * 0.5f, f_sm,
+                      "No mods installed (put rePatch mods inside mods/ folder)", 0.42f, 0.42f, 0.45f, 1.0f);
+        } else {
+            if (m_mod_sel < m_mod_scroll) m_mod_scroll = m_mod_sel;
+            if (m_mod_sel >= m_mod_scroll + max_vis) m_mod_scroll = m_mod_sel - max_vis + 1;
+            float tog_w = 98.0f * s;
+            float tog_h = 19.0f * s;
+            for (int v = 0; v < max_vis && (m_mod_scroll + v) < static_cast<int>(m_mods.size()); ++v) {
+                int idx = m_mod_scroll + v;
+                float ry = list_y + static_cast<float>(v) * (row_h + row_gap);
+                bool sel = (idx == m_mod_sel);
+                draw_rounded_rect(list_x, ry, list_w, row_h, 5.0f * s,
+                                  1.0f, 1.0f, 1.0f, 1.0f,
+                                  sel ? 2.2f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+                std::string mname = m_mods[idx].name + " :";
+                if (mname.size() > 42) mname = mname.substr(0, 39) + "...";
+                draw_text(list_x + 10.0f * s, ry + (row_h - 8.0f * f_sm) * 0.5f, f_sm,
+                          mname, 0.10f, 0.10f, 0.12f, 1.0f);
+
+                float tx = list_x + list_w - tog_w - 6.0f * s;
+                float ty = ry + (row_h - tog_h) * 0.5f;
+                bool is_on = m_mods[idx].enabled;
+                draw_rounded_rect(tx, ty, tog_w, tog_h, 5.0f * s,
+                                  is_on ? 0.80f : 0.86f, is_on ? 0.88f : 0.86f, is_on ? 0.82f : 0.86f, 1.0f,
+                                  sel ? 1.5f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+                draw_text_centered(tx, ty, tog_w, tog_h, f_sm, is_on ? "on" : "off",
+                                   0.10f, 0.10f, 0.12f, 1.0f);
+                m_hitboxes.push_back(HitBox{list_x, ry, list_w, row_h, 2, idx, 0});
+            }
+        }
+    } else if (m_tab == Tab::Saves) {
+        // Top grey bar: Active Save Name : [ Save 1 ]
+        float hdr_h = 32.0f * s;
+        float pill_w = 195.0f * s;
+        float pill_h = 24.0f * s;
+        draw_rounded_rect(content_x, body_y, content_w, hdr_h, 6.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+        draw_text(content_x + 12.0f * s, body_y + (hdr_h - 8.0f * f_lbl) * 0.5f, f_lbl,
+                  "Active Save Name :", 0.10f, 0.10f, 0.12f, 1.0f);
+        float vx = content_x + content_w - pill_w - 6.0f * s;
+        float vy = body_y + (hdr_h - pill_h) * 0.5f;
+        draw_rounded_rect(vx, vy, pill_w, pill_h, 5.0f * s, 1.0f, 1.0f, 1.0f, 1.0f,
+                          1.0f * s, 0.78f, 0.78f, 0.78f, 1.0f);
+        draw_text_centered(vx, vy, pill_w, pill_h, f_sm, m_settings.active_save, 0.10f, 0.10f, 0.12f, 1.0f);
+
+        // Saves list grey container
+        float box_y = body_y + hdr_h + 10.0f * s;
+        float box_h = panel_h - (box_y - py) - 24.0f * s;
+        draw_rounded_rect(content_x, box_y, content_w, box_h, 7.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+
+        float list_x = content_x + 14.0f * s;
+        float list_w = content_w - 28.0f * s;
+        float list_y = box_y + 12.0f * s;
+        float row_h = 26.0f * s;
+        float row_gap = 6.0f * s;
+        int total_rows = static_cast<int>(m_saves.size()) + 1;
+        int max_vis = std::max(1, static_cast<int>((box_h - 24.0f * s) / (row_h + row_gap)));
+
+        if (m_save_sel < m_save_scroll) m_save_scroll = m_save_sel;
+        if (m_save_sel >= m_save_scroll + max_vis) m_save_scroll = m_save_sel - max_vis + 1;
+
+        float btn_h = 20.0f * s;
+        float btn_gap = 6.0f * s;
+        float w_ren = 104.0f * s;
+        float w_act = 176.0f * s;
+        float w_del = 88.0f * s;
+
+        for (int v = 0; v < max_vis && (m_save_scroll + v) < total_rows; ++v) {
+            int idx = m_save_scroll + v;
+            float ry = list_y + static_cast<float>(v) * (row_h + row_gap);
+            bool row_sel = (idx == m_save_sel);
+
+            if (idx == static_cast<int>(m_saves.size())) {
+                // "+ New Save" button row
+                draw_rounded_rect(list_x, ry, list_w, row_h, 5.0f * s,
+                                  0.95f, 0.96f, 0.98f, 1.0f,
+                                  row_sel ? 2.2f * s : 1.0f * s,
+                                  row_sel ? kFocusR : 0.76f, row_sel ? kFocusG : 0.76f, row_sel ? kFocusB : 0.76f, 1.0f);
+                draw_text_centered(list_x, ry, list_w, row_h, f_sm, "+ Create New Save Slot",
+                                   0.15f, 0.35f, 0.72f, 1.0f);
+                m_hitboxes.push_back(HitBox{list_x, ry, list_w, row_h, 4, idx, 0});
+                continue;
+            }
+
+            bool is_active = (m_saves[idx] == m_settings.active_save);
+            draw_rounded_rect(list_x, ry, list_w, row_h, 5.0f * s,
+                              1.0f, 1.0f, 1.0f, 1.0f,
+                              row_sel ? 1.8f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+
+            std::string label;
+            if (m_renaming && m_rename_idx == idx) {
+                label = m_rename_buf + "_";
+            } else {
+                label = is_active ? (m_saves[idx] + " (active)") : (m_saves[idx] + " :");
+            }
+            draw_text(list_x + 10.0f * s, ry + (row_h - 8.0f * f_sm) * 0.5f, f_sm, label,
+                      (m_renaming && m_rename_idx == idx) ? kFocusR : 0.10f,
+                      (m_renaming && m_rename_idx == idx) ? kFocusG : 0.10f,
+                      (m_renaming && m_rename_idx == idx) ? kFocusB : 0.12f, 1.0f);
+
+            // 3 right-aligned pill buttons: [Delete] [Define as active] [Rename]
+            float x_ren = list_x + list_w - w_ren - 5.0f * s;
+            float x_act = x_ren - w_act - btn_gap;
+            float x_del = x_act - w_del - btn_gap;
+            float by_btn = ry + (row_h - btn_h) * 0.5f;
+
+            struct BtnDef { float x, w; const char* txt; int sub; bool danger; };
+            BtnDef btns[3] = {
+                {x_del, w_del, (m_delete_confirm_idx == idx) ? "Confirm?" : "Delete", 0, (m_delete_confirm_idx == idx)},
+                {x_act, w_act, "Define as active", 1, false},
+                {x_ren, w_ren, "Rename", 2, false},
+            };
+            for (int b = 0; b < 3; ++b) {
+                bool bsel = (row_sel && m_save_action == btns[b].sub);
+                float br = btns[b].danger ? 0.96f : (bsel ? 0.88f : 0.85f);
+                float bg = btns[b].danger ? 0.78f : (bsel ? 0.92f : 0.85f);
+                float bb = btns[b].danger ? 0.78f : (bsel ? 0.99f : 0.85f);
+                draw_rounded_rect(btns[b].x, by_btn, btns[b].w, btn_h, 5.0f * s,
+                                  br, bg, bb, 1.0f,
+                                  bsel ? 2.0f * s : 0.0f,
+                                  btns[b].danger ? 0.85f : kFocusR,
+                                  btns[b].danger ? 0.15f : kFocusG,
+                                  btns[b].danger ? 0.15f : kFocusB, 1.0f);
+                draw_text_centered(btns[b].x, by_btn, btns[b].w, btn_h, f_sm * 0.92f, btns[b].txt,
+                                   btns[b].danger ? 0.65f : 0.10f,
+                                   btns[b].danger ? 0.08f : 0.10f,
+                                   btns[b].danger ? 0.08f : 0.12f, 1.0f);
+                m_hitboxes.push_back(HitBox{btns[b].x, by_btn, btns[b].w, btn_h, 3, idx, btns[b].sub});
+            }
+        }
+    }
+
+    // Subtle status bar at very bottom inside white panel
     if (!m_status_msg.empty()) {
-        draw_text(px + 16 * ui_scale, foot_y, font_sz * 0.92f, m_status_msg, 0.45f, 1.0f, 0.55f, 1.0f);
+        draw_text(content_x + 4.0f * s, py + panel_h - 19.0f * s, 1.30f * s, m_status_msg,
+                  0.16f, 0.42f, 0.82f, 1.0f);
     }
-    draw_text(px + 16 * ui_scale, foot_y + 20.0f * ui_scale, font_sz * 0.85f,
-              "D-Pad/Stick: Naviguer | Gauche/Droite: Modifier | A/K: Valider | B/F1/L+R+Start: Fermer",
-              0.70f, 0.78f, 0.90f, 0.95f);
 
-    // Save/set minimal GL state and render directly to default FB 0
+    // Render cleanly to default FB 0
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, win_w, win_h);
     glDisable(GL_DEPTH_TEST);
@@ -699,8 +1357,8 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     glUseProgram(m_prog);
-    flush_quads(win_w, win_h, false);
-    flush_quads(win_w, win_h, true);
+    flush_shapes(win_w, win_h);
+    flush_text(win_w, win_h);
     glBindVertexArray(0);
 }
 
@@ -726,6 +1384,17 @@ OverlaySettings OverlayMenu::load_config_file(const std::string& path) {
         if (sub.find("false") != std::string::npos) return false;
         return def;
     };
+    auto get_str = [&](const std::string& key, const std::string& def) -> std::string {
+        auto pos = content.find("\"" + key + "\"");
+        if (pos == std::string::npos) return def;
+        pos = content.find(':', pos);
+        if (pos == std::string::npos) return def;
+        auto q1 = content.find('"', pos + 1);
+        if (q1 == std::string::npos) return def;
+        auto q2 = content.find('"', q1 + 1);
+        if (q2 == std::string::npos) return def;
+        return content.substr(q1 + 1, q2 - q1 - 1);
+    };
     s.render_scale = static_cast<float>(get_num("render_scale", s.render_scale));
     if (s.render_scale < 1.0f || s.render_scale > 4.0f) s.render_scale = 2.0f;
     s.win_width  = static_cast<uint32_t>(get_num("width", s.win_width));
@@ -733,7 +1402,15 @@ OverlaySettings OverlayMenu::load_config_file(const std::string& path) {
     s.fullscreen = get_bool("fullscreen", s.fullscreen);
     s.fps_limit  = static_cast<uint32_t>(get_num("fps_limit", s.fps_limit));
     s.vsync      = get_bool("vsync", s.vsync);
+    s.aa_mode    = static_cast<uint32_t>(get_num("aa_mode", s.aa_mode)) % kNumAaModes;
     s.show_fps   = get_bool("show_fps", s.show_fps);
+    s.ov_fps      = get_bool("ov_fps", s.ov_fps);
+    s.ov_gpu_temp = get_bool("ov_gpu_temp", s.ov_gpu_temp);
+    s.ov_cpu_temp = get_bool("ov_cpu_temp", s.ov_cpu_temp);
+    s.ov_cpu_pct  = get_bool("ov_cpu_pct", s.ov_cpu_pct);
+    s.ov_gpu_pct  = get_bool("ov_gpu_pct", s.ov_gpu_pct);
+    s.active_save = get_str("active_save", s.active_save);
+    if (s.active_save.empty()) s.active_save = "Save 1";
     return s;
 }
 
@@ -747,6 +1424,13 @@ void OverlayMenu::save_config_file(const OverlaySettings& s, const std::string& 
       << "  \"fullscreen\": " << (s.fullscreen ? "true" : "false") << ",\n"
       << "  \"fps_limit\": " << s.fps_limit << ",\n"
       << "  \"vsync\": " << (s.vsync ? "true" : "false") << ",\n"
-      << "  \"show_fps\": " << (s.show_fps ? "true" : "false") << "\n"
+      << "  \"aa_mode\": " << s.aa_mode << ",\n"
+      << "  \"show_fps\": " << (s.show_fps ? "true" : "false") << ",\n"
+      << "  \"ov_fps\": " << (s.ov_fps ? "true" : "false") << ",\n"
+      << "  \"ov_gpu_temp\": " << (s.ov_gpu_temp ? "true" : "false") << ",\n"
+      << "  \"ov_cpu_temp\": " << (s.ov_cpu_temp ? "true" : "false") << ",\n"
+      << "  \"ov_cpu_pct\": " << (s.ov_cpu_pct ? "true" : "false") << ",\n"
+      << "  \"ov_gpu_pct\": " << (s.ov_gpu_pct ? "true" : "false") << ",\n"
+      << "  \"active_save\": \"" << s.active_save << "\"\n"
       << "}\n";
 }

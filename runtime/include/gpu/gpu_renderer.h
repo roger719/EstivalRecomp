@@ -128,6 +128,12 @@ struct GxmFboState {
     GLuint fbo = 0;
     GLuint color_tex = 0;
     GLuint depth_rb = 0;
+    GLuint msaa_fbo = 0;
+    GLuint msaa_color_rb = 0;
+    GLuint msaa_depth_rb = 0;
+    uint32_t msaa_w = 0;
+    uint32_t msaa_h = 0;
+    uint32_t msaa_samples = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t gl_width = 0;
@@ -170,12 +176,37 @@ private:
     std::unordered_map<uint32_t, GxmFboState> m_fbos;
 
     uint32_t m_active_fbo_va = 0;
+    bool m_active_fbo_is_msaa = false;
     uint32_t m_last_rendered_fbo_va = 0;
     bool m_drew_to_default_fb = false;
 
     GLuint m_default_shader_program = 0; // 2D/UI & FBO blit shader
     GLuint m_stage_shader_program = 0;   // 3D Stage + Shadow Map + Fog shader
     GLuint m_cel_shader_program = 0;     // 3D Skinned Anime Cel-Shading + Rim shader
+
+    // Anti-Aliasing post-process & MSAA resources (0=Off, 1=FXAA, 2=SMAA, 3=MSAA 4x)
+    std::atomic<uint32_t> m_aa_mode{2};
+    GLuint m_aa_quad_vao = 0;
+    GLuint m_fxaa_prog = 0;
+    GLuint m_smaa_edge_prog = 0;
+    GLuint m_smaa_weight_prog = 0;
+    GLuint m_smaa_blend_prog = 0;
+    GLuint m_aa_edges_fbo = 0;
+    GLuint m_aa_edges_tex = 0;
+    GLuint m_aa_weights_fbo = 0;
+    GLuint m_aa_weights_tex = 0;
+    GLuint m_aa_src_fbo = 0;
+    GLuint m_aa_src_tex = 0;
+    uint32_t m_aa_fbo_w = 0;
+    uint32_t m_aa_fbo_h = 0;
+    uint32_t m_aa_src_w = 0;
+    uint32_t m_aa_src_h = 0;
+    struct AaLocs {
+        GLint fxaa_tex = -1, fxaa_texel = -1, fxaa_flipy = -1;
+        GLint edge_tex = -1, edge_texel = -1, edge_flipy = -1;
+        GLint weight_tex = -1, weight_texel = -1, weight_flipy = -1;
+        GLint blend_color = -1, blend_weight = -1, blend_texel = -1, blend_flipy = -1;
+    } m_aa_loc;
 
     struct DefaultLocs {
         GLint uWVP = -1, uScreenSpace = -1, uUseWVP = -1, uRemapDepth = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
@@ -252,7 +283,11 @@ private:
     OverlayMenu m_overlay;
     std::mutex m_overlay_mtx;
     bool m_prev_menu_combo = false;
-    bool m_prev_nav[6] = {}; // up, down, left, right, confirm, cancel
+    bool m_prev_nav[8] = {}; // up, down, left, right, confirm, cancel, prev_tab, next_tab
+    bool m_kb_tab_prev = false;
+    bool m_kb_tab_next = false;
+    bool m_kb_escape = false;
+    bool m_was_renaming = false;
 
 public:
     static GPURenderer& instance();
@@ -265,6 +300,8 @@ public:
     void set_fps_limit(uint32_t fps_limit);
     void set_vsync(bool vsync);
     void set_resolution(uint32_t width, uint32_t height);
+    void set_aa_mode(uint32_t mode);
+    uint32_t get_aa_mode() const { return m_aa_mode.load(std::memory_order_acquire); }
     uint32_t get_fps_limit() const { return m_fps_limit.load(std::memory_order_acquire); }
     bool get_vsync() const { return m_vsync.load(std::memory_order_acquire); }
 
@@ -307,6 +344,11 @@ private:
     void save_screenshot_unlocked(const std::string& path);
     void save_rgba_bmp(const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h);
     void init_default_shaders();
+    void init_aa_shaders();
+    void ensure_aa_targets(uint32_t w, uint32_t h);
+    void ensure_aa_src_target(uint32_t w, uint32_t h);
+    void resolve_active_msaa_unlocked();
+    void present_with_aa(GLuint src_tex, int src_w, int src_h, int vx, int vy, int vw, int vh, uint32_t aa_mode, bool flip_y);
     GLuint ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_base);
     void save_debug_ppm(const char* filename);
     static void unswizzle_morton(const uint8_t* src, uint8_t* dst, uint32_t width, uint32_t height, uint32_t bpp);
