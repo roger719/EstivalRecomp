@@ -198,7 +198,6 @@ void GPURenderer::shutdown() {
 }
 
 void GPURenderer::pump_events() {
-    std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_initialized) return;
 
     SDL_Event ev;
@@ -1516,22 +1515,35 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     auto fp_it = m_fprogs.find(m_current_fprog);
 
     // Fast Static 3D Mesh Cache lookup (skips CPU index scan, vertex unpacking & VBO upload for enemies/characters/stages)
-    auto compute_mesh_sig = [&](uint32_t s0, uint32_t idx_va, uint32_t idx_cnt, uint32_t idx_ty) -> uint64_t {
+    auto compute_mesh_sig = [&](uint32_t s0, uint32_t stride0, uint32_t idx_va, uint32_t idx_cnt, uint32_t idx_ty) -> uint64_t {
         uint64_t h = 14695981039346656037ULL;
-        uint32_t idx_bytes = idx_cnt * ((idx_ty == 0x01000000u) ? 4u : 2u);
+        const bool is_u32 = (idx_ty == 0x01000000u);
+        uint32_t idx_bytes = idx_cnt * (is_u32 ? 4u : 2u);
+        uint32_t i0 = 0, i1 = 0, i2 = 0;
         if (idx_bytes >= 8 && static_cast<uint64_t>(idx_va) + idx_bytes < 0xF8000000ULL) {
             uint64_t v0 = 0, v1 = 0;
             std::memcpy(&v0, mem_base + idx_va, 8);
             std::memcpy(&v1, mem_base + idx_va + (idx_bytes - 8), 8);
             h = (h ^ v0) * 1099511628211ULL;
             h = (h ^ v1) * 1099511628211ULL;
+            if (is_u32) {
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(mem_base + idx_va);
+                i0 = p[0]; i1 = p[idx_cnt / 2]; i2 = p[idx_cnt - 1];
+            } else {
+                const uint16_t* p = reinterpret_cast<const uint16_t*>(mem_base + idx_va);
+                i0 = p[0]; i1 = p[idx_cnt / 2]; i2 = p[idx_cnt - 1];
+            }
         }
-        if (s0 >= 0x10000 && s0 < 0xF0000000u) {
-            uint64_t v2 = 0, v3 = 0;
-            std::memcpy(&v2, mem_base + s0, 8);
-            std::memcpy(&v3, mem_base + s0 + 16, 8);
-            h = (h ^ v2) * 1099511628211ULL;
-            h = (h ^ v3) * 1099511628211ULL;
+        if (s0 >= 0x10000 && s0 < 0xF0000000u && stride0 > 0) {
+            uint32_t sample_idx[3] = { i0, i1, i2 };
+            for (uint32_t si : sample_idx) {
+                uint64_t off = static_cast<uint64_t>(s0) + static_cast<uint64_t>(si) * stride0;
+                if (off + 12 < 0xF8000000ULL) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, mem_base + off, 8);
+                    h = (h ^ v) * 1099511628211ULL;
+                }
+            }
         }
         return h;
     };
@@ -1539,7 +1551,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     uint64_t mesh_sig = 0;
     bool mesh_cache_eligible = false;
     GLuint cached_vao = 0;
-    if (!should_dump && index_count >= 36 && vp_it != m_vprogs.end() && m_current_vstreams[0] >= 0x10000) {
+    if (!should_dump && index_count >= 36 && vp_it != m_vprogs.end() && !vp_it->second.streams.empty() && m_current_vstreams[0] >= 0x10000) {
         bool vprog_has_uv_xform = false;
         for (const auto& p : vp_it->second.params) {
             if (p.role == GxpParamRole::UvOffset || p.role == GxpParamRole::UvScale) {
@@ -1552,10 +1564,12 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
             mesh_key = static_cast<uint64_t>(m_current_vprog) * 0x9E3779B97F4A7C15ULL
                      ^ (static_cast<uint64_t>(m_current_vstreams[0]) << 17)
                      ^ (static_cast<uint64_t>(m_current_vstreams[1]) << 3)
+                     ^ (static_cast<uint64_t>(m_current_vstreams[2]) << 29)
+                     ^ (static_cast<uint64_t>(m_current_vstreams[3]) << 41)
                      ^ (static_cast<uint64_t>(index_data_va) * 0xBF58476D1CE4E5B9ULL)
                      ^ (static_cast<uint64_t>(index_count) << 32)
                      ^ static_cast<uint64_t>(index_type);
-            mesh_sig = compute_mesh_sig(m_current_vstreams[0], index_data_va, index_count, index_type);
+            mesh_sig = compute_mesh_sig(m_current_vstreams[0], vp_it->second.streams[0].stride, index_data_va, index_count, index_type);
             auto cit = m_mesh_cache.find(mesh_key);
             if (cit != m_mesh_cache.end() && cit->second.sig_hash == mesh_sig) {
                 cit->second.last_used_frame = m_frame_count;
@@ -1914,8 +1928,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 uint32_t num_bones = std::min<uint32_t>(64u, total_floats / stride_f);
                 const float* bptr = get_ubuf_floats(m_vubufs, p.container_idx, p.res_index, num_bones * stride_f);
                 if (bptr && num_bones > 0) {
-                    std::memset(bones_data, 0, num_bones * 16 * sizeof(float));
-                    for (uint32_t b = 0; b < num_bones; ++b) {
+                    std::memset(bones_data, 0, sizeof(bones_data));
+                    for (uint32_t b = 0; b < 64; ++b) {
                         bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
                     }
                     bool any_valid = false;
@@ -2168,7 +2182,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glUniform1i(m_cel_loc.uRemapDepth, (!is_ortho_ui) ? 1 : 0);
         glUniform1f(m_cel_loc.uOutlineWidth, is_outline_pass ? outline_width : 0.0f);
         if (use_skin && uploaded_bones > 0) {
-            glUniformMatrix4fv(m_cel_loc.uBones, static_cast<GLsizei>(uploaded_bones), GL_FALSE, bones_data);
+            glUniformMatrix4fv(m_cel_loc.uBones, 64, GL_FALSE, bones_data);
         }
         // Never apply 3D directional/cel lighting to orthographic 2D/UI/Flash animations
         glUniform1i(m_cel_loc.uUseLighting, (!is_ortho_ui && has_normal) ? 1 : 0);

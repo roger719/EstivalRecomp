@@ -61,6 +61,37 @@ static VirtualClock g_vclock;
 
 static std::unordered_map<uint32_t, std::shared_ptr<EventFlagState>> g_event_flags;
 static std::mutex g_event_flags_mtx;
+
+// Synchronize OS_Thread [CpuFunc] and OS_Thread [GpuFunc]:
+// On PS Vita, GpuFunc only records GXM commands (~1ms) so CpuFunc can compute frame N+1 in parallel.
+// On PC, GpuFunc executes synchronous OpenGL draws (~6-10ms) while -Og CpuFunc finishes in ~2ms,
+// which caused CpuFunc to overwrite character/camera/bone matrices mid-frame (stutters + 1-frame-lagged outline).
+// Deferring GpuFunc's wake signal to CpuFunc until sceDisplaySetFrameBuf (before swap_buffers) keeps
+// frame N completely coherent while still letting CpuFunc compute frame N+1 during swap/vsync!
+static std::atomic<uint32_t> g_cpu_thread_uid{0};
+static std::atomic<uint32_t> g_gpu_thread_uid{0};
+static std::mutex g_deferred_wake_mtx;
+static std::shared_ptr<EventFlagState> g_deferred_wake_ef;
+static uint32_t g_deferred_wake_pat = 0;
+
+static void flush_deferred_cpu_wake() {
+    std::shared_ptr<EventFlagState> ef;
+    uint32_t pat = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_deferred_wake_mtx);
+        if (!g_deferred_wake_ef) return;
+        ef = std::move(g_deferred_wake_ef);
+        pat = g_deferred_wake_pat;
+        g_deferred_wake_pat = 0;
+    }
+    if (ef && pat != 0) {
+        {
+            std::lock_guard<std::mutex> lk(ef->mtx);
+            ef->current_pattern |= pat;
+        }
+        ef->cv.notify_all();
+    }
+}
 static std::mutex g_hle_alloc_mtx;
 static std::mutex g_vfs_mtx;
 static std::mutex g_threads_mtx;
@@ -2717,6 +2748,8 @@ static uint32_t g_display_queue_cb_size = 0;
     });
 
     register_handler(0x7A410B64, "SceDisplayUser", "sceDisplaySetFrameBuf", [](CPUContext* ctx, PALMemory& mem) {
+        // All OpenGL draw calls for frame N are complete: wake CpuFunc now so it can prepare frame N+1 during swap/pacing
+        flush_deferred_cpu_wake();
         GPURenderer::instance().swap_buffers();
         ctx->r[0] = 0;
     });
@@ -3190,6 +3223,11 @@ static uint32_t g_display_queue_cb_size = 0;
         }
         std::cout << "[SceThread] CreateThread \"" << tname << "\" entry=0x" << std::hex << entry_va
                   << " stack=0x" << stack_size << " prio=" << std::dec << priority << " -> uid=0x" << std::hex << uid << std::dec << "\n";
+        if (tname.find("CpuFunc") != std::string::npos) {
+            g_cpu_thread_uid.store(uid, std::memory_order_release);
+        } else if (tname.find("GpuFunc") != std::string::npos) {
+            g_gpu_thread_uid.store(uid, std::memory_order_release);
+        }
         ctx->r[0] = uid;
     });
 
@@ -3339,7 +3377,9 @@ static uint32_t g_display_queue_cb_size = 0;
     static std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>> g_lwmutex_map;
     struct LwCondObj {
         uint32_t lwmutex_va = 0;
-        std::condition_variable_any cv;
+        std::string name;
+        std::mutex internal_mtx;
+        std::condition_variable cv;
         uint64_t seq = 0;
     };
     static std::unordered_map<uint32_t, std::shared_ptr<LwCondObj>> g_lwcond_map;
@@ -3418,16 +3458,20 @@ static uint32_t g_display_queue_cb_size = 0;
 
     register_handler(0x48C7EAE6, "SceLibKernel", "sceKernelCreateLwCond", [=](CPUContext* ctx, PALMemory& mem) {
         uint32_t workarea = ctx->r[0];
+        uint32_t name_va = ctx->r[1];
         uint32_t lwmutex_va = ctx->r[3];
+        std::string cname = (name_va >= 0x10000) ? read_guest_string(mem, name_va) : "";
         std::lock_guard<std::mutex> lk(g_sync_map_mtx);
         auto c = std::make_shared<LwCondObj>();
         c->lwmutex_va = lwmutex_va;
+        c->name = cname;
         g_lwcond_map[workarea] = c;
         ctx->r[0] = 0;
     });
 
     register_handler(0xE1878282, "SceLibKernel", "sceKernelWaitLwCond", [=](CPUContext* ctx, PALMemory& mem) {
         uint32_t workarea = ctx->r[0];
+        uint32_t timeout_ptr = ctx->r[1];
         std::shared_ptr<LwCondObj> c;
         {
             std::lock_guard<std::mutex> lk(g_sync_map_mtx);
@@ -3436,12 +3480,23 @@ static uint32_t g_display_queue_cb_size = 0;
         }
         if (c && c->lwmutex_va != 0) {
             auto m = get_mutex(g_lwmutex_map, c->lwmutex_va);
+            std::unique_lock<std::mutex> ilk(c->internal_mtx);
             uint64_t cur_seq = c->seq;
-            c->cv.wait_for(*m, std::chrono::milliseconds(5), [&]() { return c->seq != cur_seq; });
+            m->unlock();
+            bool signaled = true;
+            if (timeout_ptr >= 0x10000 && !mem.is_invalid_range(timeout_ptr, 4)) {
+                uint32_t timeout_us = mem.read32(timeout_ptr);
+                signaled = c->cv.wait_for(ilk, std::chrono::microseconds(timeout_us), [&]() { return c->seq != cur_seq; });
+            } else {
+                c->cv.wait(ilk, [&]() { return c->seq != cur_seq; });
+            }
+            ilk.unlock();
+            m->lock();
+            ctx->r[0] = signaled ? 0u : 0x80028005u; // SCE_KERNEL_ERROR_WAIT_TIMEOUT
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ctx->r[0] = 0;
         }
-        ctx->r[0] = 0;
     });
 
     register_handler(0x3AC63B9A, "SceLibKernel", "sceKernelSignalLwCond", [](CPUContext* ctx, PALMemory& mem) {
@@ -3453,7 +3508,10 @@ static uint32_t g_display_queue_cb_size = 0;
             if (it != g_lwcond_map.end()) c = it->second;
         }
         if (c) {
-            c->seq++;
+            {
+                std::lock_guard<std::mutex> ilk(c->internal_mtx);
+                c->seq++;
+            }
             c->cv.notify_one();
         }
         ctx->r[0] = 0;
@@ -3468,7 +3526,10 @@ static uint32_t g_display_queue_cb_size = 0;
             if (it != g_lwcond_map.end()) c = it->second;
         }
         if (c) {
-            c->seq++;
+            {
+                std::lock_guard<std::mutex> ilk(c->internal_mtx);
+                c->seq++;
+            }
             c->cv.notify_all();
         }
         ctx->r[0] = 0;
@@ -3514,6 +3575,34 @@ static uint32_t g_display_queue_cb_size = 0;
             }
         }
         if (ef) {
+            uint32_t gpu_tid = g_gpu_thread_uid.load(std::memory_order_acquire);
+            uint32_t cpu_tid = g_cpu_thread_uid.load(std::memory_order_acquire);
+            // When GpuFunc finishes a frame (sets bit 0x10), flush any deferred CpuFunc wake (safety net)
+            if (gpu_tid != 0 && ctx->thread_id == gpu_tid && (pattern & 0x10u) != 0) {
+                flush_deferred_cpu_wake();
+            }
+            // When main thread wakes both CpuFunc (bit 0x2) and GpuFunc (bit 0x4) on their sync EventFlag,
+            // let GpuFunc run first and defer bit 0x2 until GpuFunc completes its OpenGL draws (sceDisplaySetFrameBuf)
+            // so CpuFunc can never overwrite bone/world/camera matrices mid-frame!
+            if (gpu_tid != 0 && cpu_tid != 0 && ctx->thread_id == 0x1000 && (pattern & 0x2u) != 0 &&
+                ef->name == "CEventFlag::Init") {
+                static bool s_logged_defer = false;
+                if (!s_logged_defer) {
+                    s_logged_defer = true;
+                    std::cout << "[Sync] Coherent CpuFunc/GpuFunc frame pacing active (uid=0x" << std::hex << uid
+                              << " pat=0x" << pattern << std::dec << ")\n";
+                }
+                {
+                    std::lock_guard<std::mutex> dlk(g_deferred_wake_mtx);
+                    g_deferred_wake_ef = ef;
+                    g_deferred_wake_pat |= 0x2u;
+                }
+                pattern &= ~0x2u;
+                if (pattern == 0) {
+                    ctx->r[0] = 0;
+                    return;
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(ef->mtx);
                 ef->current_pattern |= pattern;
@@ -3587,6 +3676,12 @@ static uint32_t g_display_queue_cb_size = 0;
             }
         };
 
+        // Safety net: if GpuFunc enters any EventFlag wait without having called sceDisplaySetFrameBuf,
+        // flush any deferred wake to CpuFunc immediately so deadlock is mathematically impossible.
+        uint32_t gpu_tid = g_gpu_thread_uid.load(std::memory_order_acquire);
+        if (gpu_tid != 0 && ctx->thread_id == gpu_tid) {
+            flush_deferred_cpu_wake();
+        }
         std::unique_lock<std::mutex> lk(ef->mtx);
 
         bool matched = false;
