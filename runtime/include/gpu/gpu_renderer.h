@@ -190,6 +190,18 @@ private:
     GLuint m_default_vbo = 0;
     GLuint m_default_ebo = 0;
 
+    struct StaticMeshEntry {
+        GLuint vao = 0;
+        GLuint vbo = 0;
+        GLuint ebo = 0;
+        uint64_t sig_hash = 0;
+        uint64_t last_used_frame = 0;
+        bool has_uv = false;
+        bool has_normal = false;
+        bool has_skin = false;
+    };
+    std::unordered_map<uint64_t, StaticMeshEntry> m_mesh_cache;
+
     uint64_t m_frame_count = 0;
     uint64_t m_draw_count = 0;
     uint64_t m_draws_this_frame = 0;

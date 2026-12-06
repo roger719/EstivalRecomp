@@ -172,6 +172,12 @@ void GPURenderer::shutdown() {
         if (m_default_vao) { glDeleteVertexArrays(1, &m_default_vao); m_default_vao = 0; }
         if (m_default_vbo) { glDeleteBuffers(1, &m_default_vbo); m_default_vbo = 0; }
         if (m_default_ebo) { glDeleteBuffers(1, &m_default_ebo); m_default_ebo = 0; }
+        for (auto& [k, me] : m_mesh_cache) {
+            if (me.vao) glDeleteVertexArrays(1, &me.vao);
+            if (me.vbo) glDeleteBuffers(1, &me.vbo);
+            if (me.ebo) glDeleteBuffers(1, &me.ebo);
+        }
+        m_mesh_cache.clear();
         SDL_GL_MakeCurrent(m_window, nullptr);
     }
 
@@ -1481,33 +1487,6 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
 
     if (index_data_va < 0x10000 || index_data_va >= 0xF0000000u || index_count > 200000) return;
 
-    // Read indices and compute [min_idx..max_idx] range to avoid unpacking unused vertices
-    static std::vector<uint32_t> indices;
-    indices.resize(index_count);
-    uint32_t min_idx = 0xFFFFFFFFu;
-    uint32_t max_idx = 0;
-    if (index_type == 0x01000000u) { // U32
-        const uint32_t* idx32 = reinterpret_cast<const uint32_t*>(mem_base + index_data_va);
-        for (uint32_t i = 0; i < index_count; ++i) {
-            uint32_t v = idx32[i];
-            indices[i] = v;
-            if (v < min_idx) min_idx = v;
-            if (v > max_idx) max_idx = v;
-        }
-    } else { // U16
-        const uint16_t* idx16 = reinterpret_cast<const uint16_t*>(mem_base + index_data_va);
-        for (uint32_t i = 0; i < index_count; ++i) {
-            uint32_t v = idx16[i];
-            indices[i] = v;
-            if (v < min_idx) min_idx = v;
-            if (v > max_idx) max_idx = v;
-        }
-    }
-    if (max_idx > 200000 || min_idx > max_idx) return; // Sanity guard
-    if (min_idx > 0) {
-        for (uint32_t i = 0; i < index_count; ++i) indices[i] -= min_idx;
-    }
-
     struct OutVert {
         float pos[4];
         float uv[2];
@@ -1516,9 +1495,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         float bweight[4];
         float bindices[4];
     };
-    const uint32_t vert_count = max_idx - min_idx + 1;
+    static std::vector<uint32_t> indices;
     static std::vector<OutVert> verts;
-    verts.resize(vert_count);
     bool is_screen_space = false;
     bool has_uv = false;
     bool has_normal = false;
@@ -1536,6 +1514,87 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
 
     auto vp_it = m_vprogs.find(m_current_vprog);
     auto fp_it = m_fprogs.find(m_current_fprog);
+
+    // Fast Static 3D Mesh Cache lookup (skips CPU index scan, vertex unpacking & VBO upload for enemies/characters/stages)
+    auto compute_mesh_sig = [&](uint32_t s0, uint32_t idx_va, uint32_t idx_cnt, uint32_t idx_ty) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        uint32_t idx_bytes = idx_cnt * ((idx_ty == 0x01000000u) ? 4u : 2u);
+        if (idx_bytes >= 8 && static_cast<uint64_t>(idx_va) + idx_bytes < 0xF8000000ULL) {
+            uint64_t v0 = 0, v1 = 0;
+            std::memcpy(&v0, mem_base + idx_va, 8);
+            std::memcpy(&v1, mem_base + idx_va + (idx_bytes - 8), 8);
+            h = (h ^ v0) * 1099511628211ULL;
+            h = (h ^ v1) * 1099511628211ULL;
+        }
+        if (s0 >= 0x10000 && s0 < 0xF0000000u) {
+            uint64_t v2 = 0, v3 = 0;
+            std::memcpy(&v2, mem_base + s0, 8);
+            std::memcpy(&v3, mem_base + s0 + 16, 8);
+            h = (h ^ v2) * 1099511628211ULL;
+            h = (h ^ v3) * 1099511628211ULL;
+        }
+        return h;
+    };
+    uint64_t mesh_key = 0;
+    uint64_t mesh_sig = 0;
+    bool mesh_cache_eligible = false;
+    GLuint cached_vao = 0;
+    if (!should_dump && index_count >= 36 && vp_it != m_vprogs.end() && m_current_vstreams[0] >= 0x10000) {
+        bool vprog_has_uv_xform = false;
+        for (const auto& p : vp_it->second.params) {
+            if (p.role == GxpParamRole::UvOffset || p.role == GxpParamRole::UvScale) {
+                vprog_has_uv_xform = true;
+                break;
+            }
+        }
+        if (!vprog_has_uv_xform) {
+            mesh_cache_eligible = true;
+            mesh_key = static_cast<uint64_t>(m_current_vprog) * 0x9E3779B97F4A7C15ULL
+                     ^ (static_cast<uint64_t>(m_current_vstreams[0]) << 17)
+                     ^ (static_cast<uint64_t>(m_current_vstreams[1]) << 3)
+                     ^ (static_cast<uint64_t>(index_data_va) * 0xBF58476D1CE4E5B9ULL)
+                     ^ (static_cast<uint64_t>(index_count) << 32)
+                     ^ static_cast<uint64_t>(index_type);
+            mesh_sig = compute_mesh_sig(m_current_vstreams[0], index_data_va, index_count, index_type);
+            auto cit = m_mesh_cache.find(mesh_key);
+            if (cit != m_mesh_cache.end() && cit->second.sig_hash == mesh_sig) {
+                cit->second.last_used_frame = m_frame_count;
+                cached_vao = cit->second.vao;
+                has_uv = cit->second.has_uv;
+                has_normal = cit->second.has_normal;
+                has_skin = cit->second.has_skin;
+            }
+        }
+    }
+
+    if (cached_vao == 0) {
+        // Read indices and compute [min_idx..max_idx] range to avoid unpacking unused vertices
+        indices.resize(index_count);
+        uint32_t min_idx = 0xFFFFFFFFu;
+        uint32_t max_idx = 0;
+        if (index_type == 0x01000000u) { // U32
+            const uint32_t* idx32 = reinterpret_cast<const uint32_t*>(mem_base + index_data_va);
+            for (uint32_t i = 0; i < index_count; ++i) {
+                uint32_t v = idx32[i];
+                indices[i] = v;
+                if (v < min_idx) min_idx = v;
+                if (v > max_idx) max_idx = v;
+            }
+        } else { // U16
+            const uint16_t* idx16 = reinterpret_cast<const uint16_t*>(mem_base + index_data_va);
+            for (uint32_t i = 0; i < index_count; ++i) {
+                uint32_t v = idx16[i];
+                indices[i] = v;
+                if (v < min_idx) min_idx = v;
+                if (v > max_idx) max_idx = v;
+            }
+        }
+        if (max_idx > 200000 || min_idx > max_idx) return; // Sanity guard
+        if (min_idx > 0) {
+            for (uint32_t i = 0; i < index_count; ++i) indices[i] -= min_idx;
+        }
+        const uint32_t vert_count = max_idx - min_idx + 1;
+        verts.resize(vert_count);
 
     // Log [GXP-REFLECT] only when SK_DEBUG_GPU=1 to avoid synchronous stdout stutters
     if (s_debug_gpu && (m_frame_count >= 195 || m_draws_this_frame >= 50) && !s_reflected_pairs[pair_key]) {
@@ -1749,6 +1808,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     } else {
         return;
     }
+    } // end if (cached_vao == 0)
 
     bool is_fbo_blit = false;
     if (has_uv && m_current_ftextures[0] != 0 && m_active_fbo_va != 0) {
@@ -2149,41 +2209,43 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glUniform1i(loc_has_tex, 0);
     }
 
-    static bool s_vao_init = false;
-    static size_t s_vbo_cap = 0;
-    static size_t s_vbo_off = 0;
-    static size_t s_ebo_cap = 0;
-    static size_t s_ebo_off = 0;
-    glBindVertexArray(m_default_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, m_default_vbo);
-    const size_t vbo_bytes = verts.size() * sizeof(OutVert);
-    // Align VBO write offset to sizeof(OutVert) so glDrawElementsBaseVertex works directly
-    const size_t vbo_stride = sizeof(OutVert);
-    if (s_vbo_cap == 0 || vbo_bytes > s_vbo_cap) {
-        s_vbo_cap = std::max<size_t>(vbo_bytes * 4, 8u * 1024u * 1024u);
-        // Make sure capacity is a multiple of vbo_stride
-        s_vbo_cap = ((s_vbo_cap + vbo_stride - 1) / vbo_stride) * vbo_stride;
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
-        s_vbo_off = 0;
-    } else if (s_vbo_off + vbo_bytes > s_vbo_cap) {
-        // Orphan the buffer when wrapping around the ring (zero CPU-GPU stall)
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
-        s_vbo_off = 0;
-    }
-    const GLint base_vertex = static_cast<GLint>(s_vbo_off / vbo_stride);
-    void* vbo_dst = glMapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
-                                     static_cast<GLsizeiptr>(vbo_bytes),
-                                     GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-    if (vbo_dst) {
-        std::memcpy(vbo_dst, verts.data(), vbo_bytes);
-        glUnmapBuffer(GL_ARRAY_BUFFER);
-    } else {
-        glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
-                        static_cast<GLsizeiptr>(vbo_bytes), verts.data());
-    }
-    s_vbo_off += vbo_bytes;
-
-    if (!s_vao_init) {
+    GLint base_vertex = 0;
+    size_t draw_ebo_off = 0;
+    if (cached_vao != 0) {
+        glBindVertexArray(cached_vao);
+    } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && (has_normal || has_skin) && !has_uv_xform) {
+        // Evict stale entries if cache grows above 1024 meshes
+        if (m_mesh_cache.size() >= 1024) {
+            for (auto it = m_mesh_cache.begin(); it != m_mesh_cache.end(); ) {
+                if (m_frame_count > it->second.last_used_frame + 300) {
+                    if (it->second.vao) glDeleteVertexArrays(1, &it->second.vao);
+                    if (it->second.vbo) glDeleteBuffers(1, &it->second.vbo);
+                    if (it->second.ebo) glDeleteBuffers(1, &it->second.ebo);
+                    it = m_mesh_cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        auto old_it = m_mesh_cache.find(mesh_key);
+        if (old_it != m_mesh_cache.end()) {
+            if (old_it->second.vao) glDeleteVertexArrays(1, &old_it->second.vao);
+            if (old_it->second.vbo) glDeleteBuffers(1, &old_it->second.vbo);
+            if (old_it->second.ebo) glDeleteBuffers(1, &old_it->second.ebo);
+            m_mesh_cache.erase(old_it);
+        }
+        StaticMeshEntry entry;
+        entry.sig_hash = mesh_sig;
+        entry.last_used_frame = m_frame_count;
+        entry.has_uv = has_uv;
+        entry.has_normal = has_normal;
+        entry.has_skin = has_skin;
+        glGenVertexArrays(1, &entry.vao);
+        glGenBuffers(1, &entry.vbo);
+        glGenBuffers(1, &entry.ebo);
+        glBindVertexArray(entry.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, entry.vbo);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts.size() * sizeof(OutVert)), verts.data(), GL_STATIC_DRAW);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, pos));
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, uv));
@@ -2196,31 +2258,81 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         glEnableVertexAttribArray(4);
         glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, bindices));
         glEnableVertexAttribArray(5);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_default_ebo);
-        s_vao_init = true;
-    }
-
-    const size_t ebo_bytes = indices.size() * sizeof(uint32_t);
-    if (s_ebo_cap == 0 || ebo_bytes > s_ebo_cap) {
-        s_ebo_cap = std::max<size_t>(ebo_bytes * 4, 4u * 1024u * 1024u);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
-        s_ebo_off = 0;
-    } else if (s_ebo_off + ebo_bytes > s_ebo_cap) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
-        s_ebo_off = 0;
-    }
-    const size_t draw_ebo_off = s_ebo_off;
-    void* ebo_dst = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
-                                     static_cast<GLsizeiptr>(ebo_bytes),
-                                     GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-    if (ebo_dst) {
-        std::memcpy(ebo_dst, indices.data(), ebo_bytes);
-        glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, entry.ebo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * sizeof(uint32_t)), indices.data(), GL_STATIC_DRAW);
+        cached_vao = entry.vao;
+        m_mesh_cache.emplace(mesh_key, entry);
     } else {
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
-                        static_cast<GLsizeiptr>(ebo_bytes), indices.data());
+        static bool s_vao_init = false;
+        static size_t s_vbo_cap = 0;
+        static size_t s_vbo_off = 0;
+        static size_t s_ebo_cap = 0;
+        static size_t s_ebo_off = 0;
+        glBindVertexArray(m_default_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_default_vbo);
+        const size_t vbo_bytes = verts.size() * sizeof(OutVert);
+        const size_t vbo_stride = sizeof(OutVert);
+        if (s_vbo_cap == 0 || vbo_bytes > s_vbo_cap) {
+            s_vbo_cap = std::max<size_t>(vbo_bytes * 4, 8u * 1024u * 1024u);
+            s_vbo_cap = ((s_vbo_cap + vbo_stride - 1) / vbo_stride) * vbo_stride;
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
+            s_vbo_off = 0;
+        } else if (s_vbo_off + vbo_bytes > s_vbo_cap) {
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_vbo_cap), nullptr, GL_STREAM_DRAW);
+            s_vbo_off = 0;
+        }
+        base_vertex = static_cast<GLint>(s_vbo_off / vbo_stride);
+        void* vbo_dst = glMapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
+                                         static_cast<GLsizeiptr>(vbo_bytes),
+                                         GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (vbo_dst) {
+            std::memcpy(vbo_dst, verts.data(), vbo_bytes);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        } else {
+            glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(s_vbo_off),
+                            static_cast<GLsizeiptr>(vbo_bytes), verts.data());
+        }
+        s_vbo_off += vbo_bytes;
+
+        if (!s_vao_init) {
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, pos));
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, uv));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, col));
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, norm));
+            glEnableVertexAttribArray(3);
+            glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, bweight));
+            glEnableVertexAttribArray(4);
+            glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(OutVert), (void*)offsetof(OutVert, bindices));
+            glEnableVertexAttribArray(5);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_default_ebo);
+            s_vao_init = true;
+        }
+
+        const size_t ebo_bytes = indices.size() * sizeof(uint32_t);
+        if (s_ebo_cap == 0 || ebo_bytes > s_ebo_cap) {
+            s_ebo_cap = std::max<size_t>(ebo_bytes * 4, 4u * 1024u * 1024u);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
+            s_ebo_off = 0;
+        } else if (s_ebo_off + ebo_bytes > s_ebo_cap) {
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(s_ebo_cap), nullptr, GL_STREAM_DRAW);
+            s_ebo_off = 0;
+        }
+        draw_ebo_off = s_ebo_off;
+        void* ebo_dst = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
+                                         static_cast<GLsizeiptr>(ebo_bytes),
+                                         GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (ebo_dst) {
+            std::memcpy(ebo_dst, indices.data(), ebo_bytes);
+            glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+        } else {
+            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(s_ebo_off),
+                            static_cast<GLsizeiptr>(ebo_bytes), indices.data());
+        }
+        s_ebo_off += ebo_bytes;
     }
-    s_ebo_off += ebo_bytes;
 
     GLenum gl_prim = GL_TRIANGLES;
     switch (prim_type) {
