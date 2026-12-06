@@ -1,4 +1,5 @@
 #include "gpu/overlay_menu.h"
+#include "gpu/button_icons.h"
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -630,6 +631,29 @@ void OverlayMenu::apply_graphics_row(int row, int dir) {
     }
 }
 
+void OverlayMenu::apply_controller_row(int row, int dir) {
+    int step = (dir < 0) ? -1 : 1;
+    switch (row) {
+        case 0: { // Button Layout (PlayStation / Xbox / Nintendo / Keyboard)
+            int idx = static_cast<int>(m_settings.controller_layout % 4u);
+            idx = (idx + step + 4) % 4;
+            m_settings.controller_layout = static_cast<uint32_t>(idx);
+            if (m_cbs.on_controller_layout) m_cbs.on_controller_layout(m_settings.controller_layout);
+            save_config_file(m_settings);
+            m_status_msg = std::string("Button Layout : ") + ButtonIcons::layout_name(m_settings.controller_layout);
+            break;
+        }
+        case 1: { // Swap Confirm / Cancel (South <-> East)
+            m_settings.swap_ab = !m_settings.swap_ab;
+            if (m_cbs.on_swap_ab) m_cbs.on_swap_ab(m_settings.swap_ab);
+            save_config_file(m_settings);
+            m_status_msg = std::string("Swap Confirm / Cancel : ") + (m_settings.swap_ab ? "on" : "off");
+            break;
+        }
+        default: break;
+    }
+}
+
 void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool confirm, bool cancel,
                                bool prev_tab, bool next_tab) {
     if (!m_open) return;
@@ -657,12 +681,12 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
     }
 
     if (prev_tab) {
-        int ti = (static_cast<int>(m_tab) + 2) % 3;
+        int ti = (static_cast<int>(m_tab) + 3) % 4;
         set_tab(static_cast<Tab>(ti));
         return;
     }
     if (next_tab) {
-        int ti = (static_cast<int>(m_tab) + 1) % 3;
+        int ti = (static_cast<int>(m_tab) + 1) % 4;
         set_tab(static_cast<Tab>(ti));
         return;
     }
@@ -720,6 +744,13 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
         } else if (confirm) {
             create_new_save_profile();
         }
+    } else if (m_tab == Tab::Controller) {
+        constexpr int kRows = 2;
+        if (up) m_ctrl_sel = (m_ctrl_sel + kRows - 1) % kRows;
+        if (down) m_ctrl_sel = (m_ctrl_sel + 1) % kRows;
+        if (dir != 0 || confirm) {
+            apply_controller_row(m_ctrl_sel, dir);
+        }
     }
 }
 
@@ -754,6 +785,9 @@ void OverlayMenu::handle_mouse_click(int mx, int my, int win_w, int win_h) {
                 }
             } else if (hb.kind == 4) {
                 create_new_save_profile();
+            } else if (hb.kind == 5) {
+                m_ctrl_sel = hb.index;
+                apply_controller_row(hb.index, 1);
             }
             return;
         }
@@ -1039,15 +1073,15 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     draw_rounded_rect(px + 3.0f * s, py + top_h, panel_w - 6.0f * s, panel_h - top_h - 3.0f * s,
                       18.0f * s, 0.99f, 0.99f, 0.99f, 0.99f);
 
-    // Top pill tabs: Graphics | Mods | Saves
-    const char* tab_labels[3] = {"Graphics", "Mods", "Saves"};
-    float tab_w = 126.0f * s;
+    // Top pill tabs: Graphics | Mods | Saves | Controller
+    const char* tab_labels[4] = {"Graphics", "Mods", "Saves", "Controller"};
+    float tab_w = 132.0f * s;
     float tab_h = 30.0f * s;
     float tab_gap = 10.0f * s;
-    float tab_x0 = px + 40.0f * s;
+    float tab_x0 = px + 34.0f * s;
     float tab_y = py + (top_h - tab_h) * 0.5f;
-    float f_tab = 1.65f * s;
-    for (int i = 0; i < 3; ++i) {
+    float f_tab = 1.55f * s;
+    for (int i = 0; i < 4; ++i) {
         float tx = tab_x0 + static_cast<float>(i) * (tab_w + tab_gap);
         bool active = (static_cast<int>(m_tab) == i);
         if (active) {
@@ -1064,18 +1098,20 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         m_hitboxes.push_back(HitBox{tx, tab_y, tab_w, tab_h, 0, i, 0});
     }
 
-    // Hint on top-right of tab bar
-    float f_hint = 1.25f * s;
+    // Dynamic hint on top-right of tab bar matching active controller layout
+    float f_hint = 1.20f * s;
     std::string tab_hint = "L/R: Tabs   -: Close";
+    if (m_settings.controller_layout == 1) tab_hint = "LB/RB: Tabs  View: Close";
+    else if (m_settings.controller_layout == 3) tab_hint = "Q/E: Tabs   F1: Close";
     float hw = measure_text(f_hint, tab_hint);
-    draw_text(px + panel_w - hw - 22.0f * s, py + (top_h - 8.0f * f_hint) * 0.5f, f_hint, tab_hint,
+    draw_text(px + panel_w - hw - 18.0f * s, py + (top_h - 8.0f * f_hint) * 0.5f, f_hint, tab_hint,
               0.30f, 0.30f, 0.32f, 1.0f);
 
-    // Section title pill ("Graphics" / "Mods" / "Saves")
+    // Section title pill ("Graphics" / "Mods" / "Saves" / "Controller")
     float content_x = px + 18.0f * s;
     float content_w = panel_w - 36.0f * s;
     float sec_y = py + top_h + 12.0f * s;
-    const char* sec_lbl = tab_labels[static_cast<int>(m_tab)];
+    const char* sec_lbl = tab_labels[static_cast<int>(m_tab) % 4];
     float sec_f = 1.95f * s;
     float sec_w = std::max(142.0f * s, measure_text(sec_f, sec_lbl) + 28.0f * s);
     float sec_h = 30.0f * s;
@@ -1336,6 +1372,96 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
                 m_hitboxes.push_back(HitBox{btns[b].x, by_btn, btns[b].w, btn_h, 3, idx, btns[b].sub});
             }
         }
+    } else if (m_tab == Tab::Controller) {
+        // Large grey rounded container matching the Controller mockup
+        float box_h = panel_h - (body_y - py) - 24.0f * s;
+        draw_rounded_rect(content_x, body_y, content_w, box_h, 7.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
+
+        float list_x = content_x + 14.0f * s;
+        float list_w = content_w - 28.0f * s;
+        float list_y = body_y + 12.0f * s;
+        float row_h  = 30.0f * s;
+        float row_gap = 8.0f * s;
+        float pill_w = 154.0f * s;
+        float pill_h = 22.0f * s;
+
+        const std::pair<const char*, std::string> ctrl_rows[2] = {
+            {"Button Layout :",          ButtonIcons::layout_name(m_settings.controller_layout)},
+            {"Swap Confirm / Cancel :",  m_settings.swap_ab ? "on" : "off"},
+        };
+
+        for (int i = 0; i < 2; ++i) {
+            float ry = list_y + static_cast<float>(i) * (row_h + row_gap);
+            bool sel = (m_ctrl_sel == i);
+            draw_rounded_rect(list_x, ry, list_w, row_h, 5.0f * s,
+                              1.0f, 1.0f, 1.0f, 1.0f,
+                              sel ? 2.2f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+            draw_text(list_x + 12.0f * s, ry + (row_h - 8.0f * f_lbl) * 0.5f, f_lbl,
+                      ctrl_rows[i].first, 0.10f, 0.10f, 0.12f, 1.0f);
+
+            float vx = list_x + list_w - pill_w - 8.0f * s;
+            float vy = ry + (row_h - pill_h) * 0.5f;
+            bool is_on_pill = (i == 1 && m_settings.swap_ab);
+            draw_rounded_rect(vx, vy, pill_w, pill_h, 5.0f * s,
+                              is_on_pill ? 0.80f : 0.84f, is_on_pill ? 0.88f : 0.84f, is_on_pill ? 0.82f : 0.84f, 1.0f,
+                              sel ? 1.6f * s : 0.0f, kFocusR, kFocusG, kFocusB, 1.0f);
+            draw_text_centered(vx, vy, pill_w, pill_h, f_sm, ctrl_rows[i].second,
+                               0.10f, 0.10f, 0.12f, 1.0f);
+            m_hitboxes.push_back(HitBox{list_x, ry, list_w, row_h, 5, i, 0});
+        }
+
+        // Clean active mapping summary card inside the grey box
+        float leg_y = list_y + 2.0f * (row_h + row_gap) + 10.0f * s;
+        float leg_h = box_h - (leg_y - body_y) - 14.0f * s;
+        draw_rounded_rect(list_x, leg_y, list_w, leg_h, 6.0f * s, 0.94f, 0.94f, 0.95f, 1.0f,
+                          1.0f * s, 0.78f, 0.78f, 0.80f, 1.0f);
+        draw_text(list_x + 14.0f * s, leg_y + 12.0f * s, f_val,
+                  "Active In-Game Prompts Preview :", 0.18f, 0.18f, 0.22f, 1.0f);
+
+        bool sw = m_settings.swap_ab;
+        uint32_t lay = m_settings.controller_layout % 4u;
+        const char* p_confirm  = (lay == 0) ? (sw ? "Circle" : "Cross") :
+                                 (lay == 1) ? (sw ? "B" : "A") :
+                                 (lay == 2) ? (sw ? "A" : "B") : (sw ? "L" : "K / Space");
+        const char* p_cancel   = (lay == 0) ? (sw ? "Cross" : "Circle") :
+                                 (lay == 1) ? (sw ? "A" : "B") :
+                                 (lay == 2) ? (sw ? "B" : "A") : (sw ? "K" : "L / Backspace");
+        const char* p_light    = (lay == 0) ? "Square" : (lay == 1) ? "X" : (lay == 2) ? "Y" : "J";
+        const char* p_heavy    = (lay == 0) ? "Triangle" : (lay == 1) ? "Y" : (lay == 2) ? "X" : "I";
+        const char* p_guard    = (lay == 0) ? "L" : (lay == 1) ? "LB" : (lay == 2) ? "L" : "Q";
+        const char* p_skill    = (lay == 0) ? "R" : (lay == 1) ? "RB" : (lay == 2) ? "R" : "E";
+        const char* p_start    = (lay == 0) ? "START" : (lay == 1) ? "Menu" : (lay == 2) ? "+" : "Enter";
+        const char* p_settings = (lay == 1) ? "View / F1" : (lay == 2) ? "- / F1" : (lay == 3) ? "F1 / Home" : "Select / F1";
+
+        const std::pair<const char*, const char*> legend[8] = {
+            {"Confirm / Jump :",   p_confirm},
+            {"Cancel / Dash :",    p_cancel},
+            {"Light Attack :",     p_light},
+            {"Heavy Attack :",     p_heavy},
+            {"Guard / Lock-On :",  p_guard},
+            {"Dash / Ninja Art :", p_skill},
+            {"Pause Menu :",       p_start},
+            {"Settings Menu :",    p_settings},
+        };
+        float col_w = (list_w - 36.0f * s) * 0.5f;
+        float row_step = 28.0f * s;
+        float start_y = leg_y + 42.0f * s;
+        for (int i = 0; i < 8; ++i) {
+            int col = i / 4;
+            int r   = i % 4;
+            float rx = list_x + 14.0f * s + static_cast<float>(col) * (col_w + 12.0f * s);
+            float ry = start_y + static_cast<float>(r) * row_step;
+            draw_text(rx, ry, f_sm, legend[i].first, 0.28f, 0.28f, 0.32f, 1.0f);
+            float bw_p = 112.0f * s;
+            float bh_p = 20.0f * s;
+            float bx_p = rx + col_w - bw_p - 6.0f * s;
+            draw_rounded_rect(bx_p, ry - 4.0f * s, bw_p, bh_p, 5.0f * s, 1.0f, 1.0f, 1.0f, 1.0f,
+                              1.0f * s, 0.78f, 0.78f, 0.82f, 1.0f);
+            draw_text_centered(bx_p, ry - 4.0f * s, bw_p, bh_p, f_sm * 0.92f, legend[i].second,
+                               0.10f, 0.10f, 0.12f, 1.0f);
+        }
+        draw_text(list_x + 14.0f * s, leg_y + leg_h - 22.0f * s, f_hint,
+                  "Updates in-game menu, HUD & tutorial button icons immediately.", 0.36f, 0.38f, 0.44f, 1.0f);
     }
 
     // Subtle status bar at very bottom inside white panel
@@ -1409,6 +1535,8 @@ OverlaySettings OverlayMenu::load_config_file(const std::string& path) {
     s.ov_cpu_temp = get_bool("ov_cpu_temp", s.ov_cpu_temp);
     s.ov_cpu_pct  = get_bool("ov_cpu_pct", s.ov_cpu_pct);
     s.ov_gpu_pct  = get_bool("ov_gpu_pct", s.ov_gpu_pct);
+    s.controller_layout = static_cast<uint32_t>(get_num("controller_layout", s.controller_layout)) % 4u;
+    s.swap_ab     = get_bool("swap_ab", s.swap_ab);
     s.active_save = get_str("active_save", s.active_save);
     if (s.active_save.empty()) s.active_save = "Save 1";
     return s;
@@ -1431,6 +1559,8 @@ void OverlayMenu::save_config_file(const OverlaySettings& s, const std::string& 
       << "  \"ov_cpu_temp\": " << (s.ov_cpu_temp ? "true" : "false") << ",\n"
       << "  \"ov_cpu_pct\": " << (s.ov_cpu_pct ? "true" : "false") << ",\n"
       << "  \"ov_gpu_pct\": " << (s.ov_gpu_pct ? "true" : "false") << ",\n"
+      << "  \"controller_layout\": " << (s.controller_layout % 4u) << ",\n"
+      << "  \"swap_ab\": " << (s.swap_ab ? "true" : "false") << ",\n"
       << "  \"active_save\": \"" << s.active_save << "\"\n"
       << "}\n";
 }

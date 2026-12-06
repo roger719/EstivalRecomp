@@ -50,6 +50,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/dispatch_table.cpp")
         runtime/src/hle/mod_manager.cpp
         runtime/src/gpu/gpu_renderer.cpp
         runtime/src/gpu/overlay_menu.cpp
+        runtime/src/gpu/button_icons.cpp
         PROPERTIES COMPILE_FLAGS "-O2"
     )
 
@@ -70,6 +71,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/dispatch_table.cpp")
         runtime/src/hle/mod_manager.cpp
         runtime/src/gpu/gpu_renderer.cpp
         runtime/src/gpu/overlay_menu.cpp
+        runtime/src/gpu/button_icons.cpp
         ${RECOMP_CHUNKS}
     )
 

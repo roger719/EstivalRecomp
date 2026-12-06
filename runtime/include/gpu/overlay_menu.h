@@ -27,6 +27,8 @@ struct OverlaySettings {
     bool ov_cpu_temp = false;
     bool ov_cpu_pct = false;
     bool ov_gpu_pct = true;
+    uint32_t controller_layout = 0; // 0=PlayStation, 1=Xbox, 2=Nintendo, 3=Keyboard
+    bool swap_ab = false;           // Swap South/East (Confirm/Cancel) buttons & prompts
     std::string active_save = "Save 1";
 };
 
@@ -37,6 +39,8 @@ struct OverlayCallbacks {
     std::function<void(uint32_t)> on_fps_limit;
     std::function<void(bool)> on_vsync;
     std::function<void(uint32_t)> on_aa_mode;
+    std::function<void(uint32_t)> on_controller_layout;
+    std::function<void(bool)> on_swap_ab;
 };
 
 struct SystemTelemetry {
@@ -52,6 +56,7 @@ public:
         Graphics = 0,
         Mods = 1,
         Saves = 2,
+        Controller = 3,
     };
 
     void init_gl();
@@ -114,6 +119,7 @@ private:
     void flush_text(int win_w, int win_h);
 
     void apply_graphics_row(int row, int dir);
+    void apply_controller_row(int row, int dir);
 
     OverlaySettings m_settings;
     OverlayCallbacks m_cbs;
@@ -127,6 +133,7 @@ private:
     int m_save_sel = 0;         // 0..m_saves.size() (last = "+ New Save")
     int m_save_action = 1;      // 0=Delete, 1=Define as active, 2=Rename
     int m_save_scroll = 0;
+    int m_ctrl_sel = 0;         // 0..1 (Button Layout, Swap Confirm/Cancel)
 
     bool m_renaming = false;
     int m_rename_idx = -1;

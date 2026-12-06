@@ -1,4 +1,5 @@
 #include "gpu/gpu_renderer.h"
+#include "gpu/button_icons.h"
 #include <fstream>
 #include <algorithm>
 #include <filesystem>
@@ -41,6 +42,8 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
     m_swap_interval_dirty = true;
     m_next_frame_time = std::chrono::steady_clock::now();
 
+    // Use consistent physical positional mapping (South=A, East=B, West=X, North=Y) across PS/Xbox/Switch pads
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) < 0) {
         std::cerr << "[GPURenderer] Erreur SDL_Init: " << SDL_GetError() << "\n";
         return false;
@@ -108,7 +111,10 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
     init_cfg.fps_limit = m_fps_limit.load();
     init_cfg.vsync = m_vsync.load();
     init_cfg.aa_mode = std::min(init_cfg.aa_mode, 3u);
+    init_cfg.controller_layout = init_cfg.controller_layout % 4u;
     m_aa_mode.store(init_cfg.aa_mode, std::memory_order_release);
+    m_controller_layout.store(init_cfg.controller_layout, std::memory_order_release);
+    m_swap_ab.store(init_cfg.swap_ab, std::memory_order_release);
     m_overlay.set_settings(init_cfg);
     m_overlay.set_callbacks(OverlayCallbacks{
         [this](float sc) { set_render_scale(sc); },
@@ -117,6 +123,8 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
         [this](uint32_t fps) { set_fps_limit(fps); },
         [this](bool vs) { set_vsync(vs); },
         [this](uint32_t aa) { set_aa_mode(aa); },
+        [this](uint32_t lay) { set_controller_layout(lay); },
+        [this](bool sw) { set_swap_ab(sw); },
     });
 
     SDL_GL_MakeCurrent(m_window, nullptr);
@@ -129,6 +137,7 @@ bool GPURenderer::init(uint32_t width, uint32_t height, bool fullscreen, uint32_
               << static_cast<int>(544 * m_render_scale.load() + 0.5f)
               << ", " << (m_fullscreen ? "Plein écran" : "Fenêtré")
               << ", AA=" << kAaNames[std::min(m_aa_mode.load(), 3u)]
+              << ", Layout=" << ButtonIcons::layout_name(m_controller_layout.load())
               << ", FPS=" << (m_fps_limit.load() == 0 ? std::string("Illimité") : std::to_string(m_fps_limit.load())) << ").\n";
     return true;
 }
@@ -139,6 +148,26 @@ void GPURenderer::set_render_scale(float scale) {
 
 void GPURenderer::set_aa_mode(uint32_t mode) {
     m_aa_mode.store(std::min(mode, 3u), std::memory_order_release);
+}
+
+void GPURenderer::set_controller_layout(uint32_t layout) {
+    m_controller_layout.store(layout % 4u, std::memory_order_release);
+    invalidate_button_textures();
+}
+
+void GPURenderer::set_swap_ab(bool swap_ab) {
+    m_swap_ab.store(swap_ab, std::memory_order_release);
+    invalidate_button_textures();
+}
+
+void GPURenderer::invalidate_button_textures() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& [va, tex] : m_textures) {
+        if (tex.is_button_icon_tex) {
+            tex.uploaded = false;
+            tex.last_hash_frame = ~0ULL;
+        }
+    }
 }
 
 void GPURenderer::set_vsync(bool vsync) {
@@ -396,8 +425,9 @@ void GPURenderer::pump_events() {
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))    st.buttons |= 0x00000020u;
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_DPAD_DOWN))     st.buttons |= 0x00000040u;
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_DPAD_LEFT))     st.buttons |= 0x00000080u;
-        if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_A))             st.buttons |= 0x00004000u; // Cross
-        if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_B))             st.buttons |= 0x00002000u; // Circle
+        bool swap_ab = m_swap_ab.load(std::memory_order_acquire);
+        if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_A))             st.buttons |= swap_ab ? 0x00002000u : 0x00004000u; // South (Cross / Circle if swapped)
+        if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_B))             st.buttons |= swap_ab ? 0x00004000u : 0x00002000u; // East (Circle / Cross if swapped)
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_X))             st.buttons |= 0x00008000u; // Square
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_Y))             st.buttons |= 0x00001000u; // Triangle
         if (SDL_GameControllerGetButton(m_controller, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  st.buttons |= 0x00000100u; // L
@@ -1937,6 +1967,13 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
             }
         }
         apply_gxm_swizzle(final_rgba, swizzle);
+        if (base_fmt == 0x87000000u && w == 32 && h == 32) {
+            auto lay = static_cast<ControllerLayout>(m_controller_layout.load(std::memory_order_acquire));
+            bool sw  = m_swap_ab.load(std::memory_order_acquire);
+            if (ButtonIcons::patch_standalone_button_sprite(final_rgba.data(), w, h, src, 1024, lay, sw)) {
+                tex.is_button_icon_tex = true;
+            }
+        }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, final_rgba.data());
     } else if (base_fmt == 0x94000000u && tex.palette_va >= 0x10000 && tex.palette_va + 64 < 0xF0000000u) {
         // P4 (4-bit palettized, 16-entry RGBA palette)
@@ -2146,6 +2183,13 @@ GLuint GPURenderer::ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_
         else if (is_tiled) untile_32x32(src, final_rgba.data(), w, h, 4);
         else copy_linear_rows(src, final_rgba.data(), w, h, tex.stride, 4);
         apply_gxm_swizzle(final_rgba, swizzle);
+        if (base_fmt == 0x0C000000u && w == 512 && (h == 256 || h == 512)) {
+            auto lay = static_cast<ControllerLayout>(m_controller_layout.load(std::memory_order_acquire));
+            bool sw  = m_swap_ab.load(std::memory_order_acquire);
+            if (ButtonIcons::patch_font_atlas_buttons(final_rgba.data(), w, h, cur_hash, lay, sw)) {
+                tex.is_button_icon_tex = true;
+            }
+        }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, final_rgba.data());
     }
 
@@ -3707,14 +3751,15 @@ void GPURenderer::swap_buffers() {
         {
             std::lock_guard<std::mutex> olk(m_overlay_mtx);
             static const bool s_capture_ui = (std::getenv("SK_CAPTURE_UI") != nullptr && std::string(std::getenv("SK_CAPTURE_UI")) == "1");
-            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80)) {
+            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80 || m_frame_count == 90)) {
                 if (!m_overlay.is_open()) m_overlay.toggle();
                 if (m_frame_count == 60) m_overlay.set_tab(OverlayMenu::Tab::Graphics);
                 if (m_frame_count == 70) m_overlay.set_tab(OverlayMenu::Tab::Mods);
                 if (m_frame_count == 80) m_overlay.set_tab(OverlayMenu::Tab::Saves);
+                if (m_frame_count == 90) m_overlay.set_tab(OverlayMenu::Tab::Controller);
             }
             m_overlay.render(dw, dh, m_current_fps);
-            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80)) {
+            if (s_capture_ui && (m_frame_count == 60 || m_frame_count == 70 || m_frame_count == 80 || m_frame_count == 90)) {
                 glFinish();
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 std::vector<uint8_t> px(dw * dh * 4), flipped(dw * dh * 4);
@@ -3724,7 +3769,8 @@ void GPURenderer::swap_buffers() {
                     std::memcpy(flipped.data() + y * dw * 4, px.data() + (dh - 1 - y) * dw * 4, dw * 4);
                 const char* name = (m_frame_count == 60) ? "captures/ui_graphics.bmp"
                                  : (m_frame_count == 70) ? "captures/ui_mods.bmp"
-                                                         : "captures/ui_saves.bmp";
+                                 : (m_frame_count == 80) ? "captures/ui_saves.bmp"
+                                                         : "captures/ui_controller.bmp";
                 save_rgba_bmp(name, flipped.data(), static_cast<uint32_t>(dw), static_cast<uint32_t>(dh));
             }
         }

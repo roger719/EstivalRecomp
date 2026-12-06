@@ -118,6 +118,7 @@ struct GxmTextureState {
     uint8_t u_addr_mode = 0; // SceGxmTextureAddrMode (0=REPEAT, 1=MIRROR, 2=CLAMP, 3=MIRROR_CLAMP, 5/7=CLAMP_BORDER)
     uint8_t v_addr_mode = 0;
     bool wrap_dirty = true;
+    bool is_button_icon_tex = false;
     GLuint gl_tex_id = 0;
     bool uploaded = false;
     uint64_t content_hash = 0;
@@ -186,6 +187,8 @@ private:
 
     // Anti-Aliasing post-process & MSAA resources (0=Off, 1=FXAA, 2=SMAA, 3=MSAA 4x)
     std::atomic<uint32_t> m_aa_mode{2};
+    std::atomic<uint32_t> m_controller_layout{0}; // 0=PlayStation, 1=Xbox, 2=Nintendo, 3=Keyboard
+    std::atomic<bool> m_swap_ab{false};           // Swap South/East (Confirm/Cancel)
     GLuint m_aa_quad_vao = 0;
     GLuint m_fxaa_prog = 0;
     GLuint m_smaa_edge_prog = 0;
@@ -301,7 +304,11 @@ public:
     void set_vsync(bool vsync);
     void set_resolution(uint32_t width, uint32_t height);
     void set_aa_mode(uint32_t mode);
+    void set_controller_layout(uint32_t layout);
+    void set_swap_ab(bool swap_ab);
     uint32_t get_aa_mode() const { return m_aa_mode.load(std::memory_order_acquire); }
+    uint32_t get_controller_layout() const { return m_controller_layout.load(std::memory_order_acquire); }
+    bool get_swap_ab() const { return m_swap_ab.load(std::memory_order_acquire); }
     uint32_t get_fps_limit() const { return m_fps_limit.load(std::memory_order_acquire); }
     bool get_vsync() const { return m_vsync.load(std::memory_order_acquire); }
 
@@ -348,6 +355,7 @@ private:
     void ensure_aa_targets(uint32_t w, uint32_t h);
     void ensure_aa_src_target(uint32_t w, uint32_t h);
     void resolve_active_msaa_unlocked();
+    void invalidate_button_textures();
     void present_with_aa(GLuint src_tex, int src_w, int src_h, int vx, int vy, int vw, int vh, uint32_t aa_mode, bool flip_y);
     GLuint ensure_texture_uploaded(uint32_t tex_va, const uint8_t* mem_base);
     void save_debug_ppm(const char* filename);
