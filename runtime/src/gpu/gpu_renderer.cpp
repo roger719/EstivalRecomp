@@ -1919,16 +1919,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     float shadow_col[4] = {0.65f, 0.70f, 0.80f, 0.5f};
     float fog_col[4] = {0.75f, 0.88f, 1.0f, 0.0f};
     static float bones_data[64 * 16];
-    static uint64_t s_last_bones_frame = ~0ULL;
-    static const float* s_last_bones_ptr = nullptr;
-    static uint32_t s_last_bones_cnt = 0;
-    static uint32_t s_last_bones_stride = 0;
-    static uint64_t s_last_bones_sig = 0;
     uint32_t uploaded_bones = 0;
-    bool bones_dirty = true;
-    const float* cur_bones_ptr = nullptr;
-    uint32_t cur_bones_stride = 0;
-    uint64_t cur_bones_sig = 0;
 
     if (!is_fbo_blit && vp_it != m_vprogs.end()) {
         for (const auto& p : vp_it->second.params) {
@@ -1940,53 +1931,35 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
                 uint32_t num_bones = std::min<uint32_t>(64u, total_floats / stride_f);
                 const float* bptr = get_ubuf_floats(m_vubufs, p.container_idx, p.res_index, num_bones * stride_f);
                 if (bptr && num_bones > 0) {
-                    uint64_t bsig = 14695981039346656037ULL;
-                    uint64_t s0 = 0, s1 = 0, s2 = 0;
-                    std::memcpy(&s0, bptr, 8);
-                    std::memcpy(&s1, bptr + (num_bones / 2) * stride_f, 8);
-                    std::memcpy(&s2, bptr + (num_bones - 1) * stride_f + (stride_f - 2), 8);
-                    bsig = ((bsig ^ s0) * 1099511628211ULL ^ s1) * 1099511628211ULL ^ s2;
-                    if (s_last_bones_frame == m_frame_count && s_last_bones_ptr == bptr &&
-                        s_last_bones_cnt == num_bones && s_last_bones_stride == stride_f &&
-                        s_last_bones_sig == bsig) {
+                    std::memset(bones_data, 0, sizeof(bones_data));
+                    for (uint32_t b = 0; b < 64; ++b) {
+                        bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
+                    }
+                    bool any_valid = false;
+                    for (uint32_t b = 0; b < num_bones; ++b) {
+                        const float* bm = bptr + b * stride_f;
+                        bool ok = true;
+                        float bsum = 0.0f;
+                        for (uint32_t k = 0; k < stride_f; ++k) {
+                            if (!std::isfinite(bm[k]) || std::fabs(bm[k]) > 1e5f) { ok = false; break; }
+                            bsum += std::fabs(bm[k]);
+                        }
+                        if (ok && bsum > 0.1f) {
+                            if (stride_f == 16) {
+                                std::memcpy(&bones_data[b * 16], bm, 16 * sizeof(float));
+                            } else {
+                                float* dst = &bones_data[b * 16];
+                                dst[0]=bm[0]; dst[4]=bm[1]; dst[8]=bm[2];  dst[12]=bm[3];
+                                dst[1]=bm[4]; dst[5]=bm[5]; dst[9]=bm[6];  dst[13]=bm[7];
+                                dst[2]=bm[8]; dst[6]=bm[9]; dst[10]=bm[10]; dst[14]=bm[11];
+                                dst[3]=0.0f;  dst[7]=0.0f;  dst[11]=0.0f;  dst[15]=1.0f;
+                            }
+                            any_valid = true;
+                        }
+                    }
+                    if (any_valid) {
                         use_skin = 1;
                         uploaded_bones = num_bones;
-                        bones_dirty = false;
-                    } else {
-                        std::memset(bones_data, 0, sizeof(bones_data));
-                        for (uint32_t b = 0; b < 64; ++b) {
-                            bones_data[b*16+0] = bones_data[b*16+5] = bones_data[b*16+10] = bones_data[b*16+15] = 1.0f;
-                        }
-                        bool any_valid = false;
-                        for (uint32_t b = 0; b < num_bones; ++b) {
-                            const float* bm = bptr + b * stride_f;
-                            bool ok = true;
-                            float bsum = 0.0f;
-                            for (uint32_t k = 0; k < stride_f; ++k) {
-                                if (!std::isfinite(bm[k]) || std::fabs(bm[k]) > 1e5f) { ok = false; break; }
-                                bsum += std::fabs(bm[k]);
-                            }
-                            if (ok && bsum > 0.1f) {
-                                if (stride_f == 16) {
-                                    std::memcpy(&bones_data[b * 16], bm, 16 * sizeof(float));
-                                } else {
-                                    float* dst = &bones_data[b * 16];
-                                    dst[0]=bm[0]; dst[4]=bm[1]; dst[8]=bm[2];  dst[12]=bm[3];
-                                    dst[1]=bm[4]; dst[5]=bm[5]; dst[9]=bm[6];  dst[13]=bm[7];
-                                    dst[2]=bm[8]; dst[6]=bm[9]; dst[10]=bm[10]; dst[14]=bm[11];
-                                    dst[3]=0.0f;  dst[7]=0.0f;  dst[11]=0.0f;  dst[15]=1.0f;
-                                }
-                                any_valid = true;
-                            }
-                        }
-                        if (any_valid) {
-                            use_skin = 1;
-                            uploaded_bones = num_bones;
-                            cur_bones_ptr = bptr;
-                            cur_bones_stride = stride_f;
-                            cur_bones_sig = bsig;
-                            bones_dirty = true;
-                        }
                     }
                 }
             } else if (total_floats == 16) {
@@ -2211,13 +2184,8 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
         // Remap Vita [0,1] NDC Z -> OpenGL [-1,1] for 3D perspective draws so characters match 3D stage depth!
         glUniform1i(m_cel_loc.uRemapDepth, (!is_ortho_ui) ? 1 : 0);
         glUniform1f(m_cel_loc.uOutlineWidth, is_outline_pass ? outline_width : 0.0f);
-        if (use_skin && uploaded_bones > 0 && bones_dirty) {
+        if (use_skin && uploaded_bones > 0) {
             glUniformMatrix4fv(m_cel_loc.uBones, 64, GL_FALSE, bones_data);
-            s_last_bones_frame = m_frame_count;
-            s_last_bones_ptr = cur_bones_ptr;
-            s_last_bones_cnt = uploaded_bones;
-            s_last_bones_stride = cur_bones_stride;
-            s_last_bones_sig = cur_bones_sig;
         }
         // Never apply 3D directional/cel lighting to orthographic 2D/UI/Flash animations
         glUniform1i(m_cel_loc.uUseLighting, (!is_ortho_ui && has_normal) ? 1 : 0);
@@ -2262,7 +2230,7 @@ void GPURenderer::draw(uint32_t prim_type, uint32_t index_type, uint32_t index_d
     size_t draw_ebo_off = 0;
     if (cached_vao != 0) {
         glBindVertexArray(cached_vao);
-    } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && (has_normal || has_skin) && !has_uv_xform) {
+    } else if (mesh_cache_eligible && !is_fbo_blit && !is_screen_space && !is_ortho_ui && !has_vs_mparam && (has_normal || has_skin) && !has_uv_xform) {
         // Evict stale entries if cache grows above 2048 meshes (throttled to once every 60 frames)
         static uint64_t s_last_mesh_evict_frame = 0;
         if (m_mesh_cache.size() >= 2048 && m_frame_count >= s_last_mesh_evict_frame + 60) {
