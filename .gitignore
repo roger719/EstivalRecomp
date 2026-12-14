@@ -3,20 +3,33 @@ game_data/
 mods/
 savedata/
 savedata_backups/
+savedata_profiles/
+photos/
 input.elf
 *.elf
 *.bin
 *.vpk
 *.usm
 *.awb
+*.tpk
+*.gxt
+*.g1m
+*.g1t
 
 # Auto-generated C++ lifted from user's own eboot.bin (NEVER commit)
 generated/
 
-# Build & runtime outputs
+# Build, release archives & runtime outputs
 build/
+build_switch/
 dist/
+release/
 captures/
+*.nro
+*.nacp
+*.zip
+*.7z
+*.tar.gz
 sk_config.json
 *.ppm
 *.bmp
@@ -38,6 +51,7 @@ tools/SceGxm.yml
 tools/db.json
 tools/db.yml
 tools/nids.json
+tools/switch_icon.jpg
 tools/*.zip
 tests/test_pal_memory
 ghidra_proj/

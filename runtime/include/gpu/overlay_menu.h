@@ -14,6 +14,22 @@ enum class AntiAliasingMode : uint32_t {
 };
 
 struct OverlaySettings {
+#if defined(__SWITCH__)
+    float render_scale = 1.0f;    // 1.0x native on Switch (up to 4.0x in settings)
+    uint32_t win_width = 1280;
+    uint32_t win_height = 720;
+    bool fullscreen = true;
+    uint32_t fps_limit = 60;      // 30, 60, 120, 0 (Unlimited)
+    bool vsync = true;
+    uint32_t aa_mode = 0;         // 0=Off by default on Switch for max FPS (FXAA/SMAA/MSAA available)
+    bool show_fps = false;
+    bool ov_fps = true;
+    bool ov_gpu_temp = true;
+    bool ov_cpu_temp = false;
+    bool ov_cpu_pct = false;
+    bool ov_gpu_pct = false;
+    uint32_t controller_layout = 2; // Nintendo layout by default on Switch
+#else
     float render_scale = 2.0f;    // Auto-synced with selected resolution (1.0 .. 4.0)
     uint32_t win_width = 1920;
     uint32_t win_height = 1080;
@@ -28,7 +44,10 @@ struct OverlaySettings {
     bool ov_cpu_pct = false;
     bool ov_gpu_pct = true;
     uint32_t controller_layout = 0; // 0=PlayStation, 1=Xbox, 2=Nintendo, 3=Keyboard
+#endif
     bool swap_ab = false;           // Swap South/East (Confirm/Cancel) buttons & prompts
+    bool cpu_boost = false;         // Switch: 1.78 GHz CPU Boost (Off by default)
+    bool photo_mode_enabled = true; // Allow opening Photo Mode via Right Stick click (R3)
     std::string active_save = "Save 1";
 };
 
@@ -41,6 +60,8 @@ struct OverlayCallbacks {
     std::function<void(uint32_t)> on_aa_mode;
     std::function<void(uint32_t)> on_controller_layout;
     std::function<void(bool)> on_swap_ab;
+    std::function<void(bool)> on_cpu_boost;
+    std::function<void(bool)> on_photo_mode_enabled;
 };
 
 struct SystemTelemetry {
@@ -57,6 +78,7 @@ public:
         Mods = 1,
         Saves = 2,
         Controller = 3,
+        Misc = 4,
     };
 
     void init_gl();
@@ -82,8 +104,34 @@ public:
     void handle_text_backspace();
     void handle_text_commit(bool accept);
 
+    struct PhotoHudState {
+        float fov_scale = 1.0f;
+        float roll_deg = 0.0f;
+        int filter_mode = 0;
+        int blur_level = 0;      // 0..4 (0%, 25%, 50%, 75%, 100%)
+        int focus_level = 0;     // 0=Auto, 1..10 manual distance
+        bool hide_hud = true;
+        bool show_help = true;
+        int selected_row = 0;    // 0..5
+        std::string toast_msg;
+        float flash_alpha = 0.0f;
+    };
+
     // Render crisp overlay directly on default FB 0 (called from GPURenderer::swap_buffers)
     void render(int win_w, int win_h, uint32_t current_fps);
+    void render_photo_hud(int win_w, int win_h, const PhotoHudState& st);
+    void set_perf_breakdown(float cpu_ms, float gl_ms, float swap_ms, uint32_t draws,
+                            float vtx_ms = 0.0f, float unif_ms = 0.0f, float drw_ms = 0.0f,
+                            float misc_ms = 0.0f) {
+        m_perf_cpu_ms = cpu_ms;
+        m_perf_gl_ms = gl_ms;
+        m_perf_swap_ms = swap_ms;
+        m_perf_draws = draws;
+        m_perf_vtx_ms = vtx_ms;
+        m_perf_unif_ms = unif_ms;
+        m_perf_drw_ms = drw_ms;
+        m_perf_misc_ms = misc_ms;
+    }
 
     // Persist/load sk_config.json
     static OverlaySettings load_config_file(const std::string& path = "sk_config.json");
@@ -120,6 +168,7 @@ private:
 
     void apply_graphics_row(int row, int dir);
     void apply_controller_row(int row, int dir);
+    void apply_misc_row(int row, int dir);
 
     OverlaySettings m_settings;
     OverlayCallbacks m_cbs;
@@ -134,6 +183,7 @@ private:
     int m_save_action = 1;      // 0=Delete, 1=Define as active, 2=Rename
     int m_save_scroll = 0;
     int m_ctrl_sel = 0;         // 0..1 (Button Layout, Swap Confirm/Cancel)
+    int m_misc_sel = 0;         // 0..1 (Mode Photo R3, Mode FPS)
 
     bool m_renaming = false;
     int m_rename_idx = -1;
@@ -147,6 +197,14 @@ private:
 
     // Hardware telemetry (sampled 1 Hz)
     SystemTelemetry m_telem;
+    float m_perf_cpu_ms = 0.0f;
+    float m_perf_gl_ms = 0.0f;
+    float m_perf_swap_ms = 0.0f;
+    float m_perf_vtx_ms = 0.0f;
+    float m_perf_unif_ms = 0.0f;
+    float m_perf_drw_ms = 0.0f;
+    float m_perf_misc_ms = 0.0f;
+    uint32_t m_perf_draws = 0;
     std::chrono::steady_clock::time_point m_last_telem_poll{};
     uint64_t m_prev_cpu_total = 0;
     uint64_t m_prev_cpu_idle = 0;

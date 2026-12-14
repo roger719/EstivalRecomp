@@ -42,9 +42,10 @@ inline const char* layout_name(uint32_t layout) {
 bool patch_font_atlas_buttons(uint8_t* rgba, uint32_t w, uint32_t h, uint64_t content_hash,
                               ControllerLayout layout, bool swap_ab);
 
-// Check if a 32x32 BC3 UI sprite matches one of the game's standalone PlayStation button textures
-// (L, R, Circle, Square, Triangle from Ui/*.cat). If matched, renders the replacement button into rgba.
-// Returns true if the texture is a recognized standalone button sprite.
+// Check if a BC3 UI texture matches one of the game's standalone PlayStation button sprites
+// (32x32 Cross, Circle, Square, Triangle, L, R, R2, R3, Start, Select from Ui/*.cat) or a
+// UI banner with a baked PlayStation button (256x128 action HUD bar). If matched, patches
+// the replacement button into rgba. Returns true if the texture is a recognized button asset.
 bool patch_standalone_button_sprite(uint8_t* rgba, uint32_t w, uint32_t h,
                                     const uint8_t* raw_bc3, size_t raw_size,
                                     ControllerLayout layout, bool swap_ab);

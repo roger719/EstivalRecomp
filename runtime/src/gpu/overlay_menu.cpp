@@ -1,9 +1,14 @@
 #include "gpu/overlay_menu.h"
 #include "gpu/button_icons.h"
+#if defined(__SWITCH__)
+#include <switch.h>
+#include <glad/glad.h>
+#else
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -124,8 +129,8 @@ struct ResPreset {
 };
 static const ResPreset kResPresets[] = {
     {960,  544,  1.0f},
-    {1280, 720,  1.5f},
-    {1600, 900,  1.75f},
+    {1280, 720,  1.333f},
+    {1600, 900,  1.667f},
     {1920, 1080, 2.0f},
     {2560, 1440, 3.0f},
     {3840, 2160, 4.0f},
@@ -348,7 +353,9 @@ void OverlayMenu::shutdown_gl() {
     if (m_vbo) { glDeleteBuffers(1, &m_vbo); m_vbo = 0; }
     if (m_vao) { glDeleteVertexArrays(1, &m_vao); m_vao = 0; }
     if (m_prog) { glDeleteProgram(m_prog); m_prog = 0; }
+#if !defined(__SWITCH__)
     if (m_nvml_lib) { dlclose(m_nvml_lib); m_nvml_lib = nullptr; m_nvml_dev = nullptr; }
+#endif
 }
 
 void OverlayMenu::set_settings(const OverlaySettings& s) {
@@ -576,6 +583,22 @@ void OverlayMenu::apply_graphics_row(int row, int dir) {
     int step = (dir != 0) ? dir : 1;
     switch (row) {
         case 0: { // Resolution (syncs window size + matching internal 3D render_scale)
+#if defined(__SWITCH__)
+            constexpr int kSwResPresets = 4; // 544p (1.0x), 720p (1.33x), 900p (1.67x), 1080p (2.0x)
+            int idx = 0;
+            float best_diff = 1e9f;
+            for (int i = 0; i < kSwResPresets; ++i) {
+                float diff = std::fabs(m_settings.render_scale - kResPresets[i].scale);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    idx = i;
+                }
+            }
+            idx = (idx + step + kSwResPresets) % kSwResPresets;
+            m_settings.render_scale = kResPresets[idx].scale;
+            if (m_cbs.on_render_scale) m_cbs.on_render_scale(m_settings.render_scale);
+            save_config_file(m_settings);
+#else
             int idx = 3; // 1920x1080 default
             for (int i = 0; i < kNumResPresets; ++i) {
                 if (m_settings.win_width == kResPresets[i].w && m_settings.win_height == kResPresets[i].h) {
@@ -590,6 +613,7 @@ void OverlayMenu::apply_graphics_row(int row, int dir) {
             if (m_cbs.on_window_res) m_cbs.on_window_res(m_settings.win_width, m_settings.win_height);
             if (m_cbs.on_render_scale) m_cbs.on_render_scale(m_settings.render_scale);
             save_config_file(m_settings);
+#endif
             break;
         }
         case 1: { // Framerate
@@ -654,6 +678,19 @@ void OverlayMenu::apply_controller_row(int row, int dir) {
     }
 }
 
+void OverlayMenu::apply_misc_row(int row, int /*dir*/) {
+    switch (row) {
+        case 0: { // Mode Photo (R3)
+            m_settings.photo_mode_enabled = !m_settings.photo_mode_enabled;
+            if (m_cbs.on_photo_mode_enabled) m_cbs.on_photo_mode_enabled(m_settings.photo_mode_enabled);
+            save_config_file(m_settings);
+            m_status_msg = std::string("Mode Photo (Stick D) : ") + (m_settings.photo_mode_enabled ? "active" : "desactive");
+            break;
+        }
+        default: break;
+    }
+}
+
 void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool confirm, bool cancel,
                                bool prev_tab, bool next_tab) {
     if (!m_open) return;
@@ -681,12 +718,12 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
     }
 
     if (prev_tab) {
-        int ti = (static_cast<int>(m_tab) + 3) % 4;
+        int ti = (static_cast<int>(m_tab) + 4) % 5;
         set_tab(static_cast<Tab>(ti));
         return;
     }
     if (next_tab) {
-        int ti = (static_cast<int>(m_tab) + 1) % 4;
+        int ti = (static_cast<int>(m_tab) + 1) % 5;
         set_tab(static_cast<Tab>(ti));
         return;
     }
@@ -694,7 +731,11 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
     int dir = (right ? 1 : 0) - (left ? 1 : 0);
 
     if (m_tab == Tab::Graphics) {
+#if defined(__SWITCH__)
         constexpr int kRows = 10;
+#else
+        constexpr int kRows = 10;
+#endif
         if (up) m_gfx_sel = (m_gfx_sel + kRows - 1) % kRows;
         if (down) m_gfx_sel = (m_gfx_sel + 1) % kRows;
         if (dir != 0 || confirm) {
@@ -751,6 +792,11 @@ void OverlayMenu::handle_input(bool up, bool down, bool left, bool right, bool c
         if (dir != 0 || confirm) {
             apply_controller_row(m_ctrl_sel, dir);
         }
+    } else if (m_tab == Tab::Misc) {
+        m_misc_sel = 0;
+        if (dir != 0 || confirm) {
+            apply_misc_row(0, dir);
+        }
     }
 }
 
@@ -788,6 +834,9 @@ void OverlayMenu::handle_mouse_click(int mx, int my, int win_w, int win_h) {
             } else if (hb.kind == 5) {
                 m_ctrl_sel = hb.index;
                 apply_controller_row(hb.index, 1);
+            } else if (hb.kind == 6) {
+                m_misc_sel = hb.index;
+                apply_misc_row(hb.index, 1);
             }
             return;
         }
@@ -801,6 +850,24 @@ void OverlayMenu::poll_telemetry() {
     }
     m_last_telem_poll = now;
 
+#if defined(__SWITCH__)
+    if (m_settings.ov_gpu_temp || m_settings.ov_cpu_temp) {
+        static bool s_ts_init = false;
+        static bool s_ts_ok = false;
+        if (!s_ts_init) {
+            s_ts_init = true;
+            s_ts_ok = R_SUCCEEDED(tsInitialize());
+        }
+        if (s_ts_ok) {
+            s32 soc_c = 0;
+            if (R_SUCCEEDED(tsGetTemperature(TsLocation_External, &soc_c))) {
+                m_telem.gpu_temp_c = static_cast<int>(soc_c);
+                m_telem.cpu_temp_c = static_cast<int>(soc_c);
+            }
+        }
+    }
+    return;
+#else
     // 1. CPU % from /proc/stat
     if (m_settings.ov_cpu_pct) {
         std::ifstream f("/proc/stat");
@@ -894,6 +961,7 @@ void OverlayMenu::poll_telemetry() {
             }
         }
     }
+#endif
 }
 
 void OverlayMenu::draw_rounded_rect(float x, float y, float w, float h, float radius,
@@ -992,6 +1060,16 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         std::vector<std::string> lines;
         if (m_settings.ov_fps) {
             lines.push_back("FPS: " + std::to_string(current_fps));
+#if defined(__SWITCH__)
+            char pbuf[96];
+            std::snprintf(pbuf, sizeof(pbuf), "CPU:%.1f GL:%.1f SWP:%.1f (%ud)",
+                          m_perf_cpu_ms, m_perf_gl_ms, m_perf_swap_ms, m_perf_draws);
+            lines.push_back(pbuf);
+            char gbuf[96];
+            std::snprintf(gbuf, sizeof(gbuf), "V:%.1f U:%.1f D:%.1f M:%.1f",
+                          m_perf_vtx_ms, m_perf_unif_ms, m_perf_drw_ms, m_perf_misc_ms);
+            lines.push_back(gbuf);
+#endif
         }
         if (m_settings.ov_gpu_temp) {
             lines.push_back(m_telem.gpu_temp_c >= 0
@@ -1026,14 +1104,14 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         float bw = max_w + pad_x * 2.0f;
         float bh = static_cast<float>(lines.size()) * line_h + pad_y * 2.0f - 4.0f * s;
 
-        draw_rounded_rect(bx, by, bw, bh, 10.0f * s, 0.07f, 0.08f, 0.11f, 0.80f,
-                          1.2f * s, 0.85f, 0.85f, 0.88f, 0.40f);
+        draw_rounded_rect(bx, by, bw, bh, 12.0f * s, 0.96f, 0.96f, 0.97f, 0.90f,
+                          1.5f * s, 0.76f, 0.76f, 0.78f, 0.95f);
         for (size_t i = 0; i < lines.size(); ++i) {
-            float tr = 0.94f, tg = 0.95f, tb = 0.97f;
+            float tr = 0.14f, tg = 0.15f, tb = 0.18f;
             if (i == 0 && m_settings.ov_fps) {
-                if (current_fps >= 55) { tr = 0.35f; tg = 0.96f; tb = 0.50f; }
-                else if (current_fps >= 30) { tr = 1.0f; tg = 0.86f; tb = 0.30f; }
-                else { tr = 1.0f; tg = 0.35f; tb = 0.35f; }
+                if (current_fps >= 55) { tr = 0.08f; tg = 0.56f; tb = 0.24f; }
+                else if (current_fps >= 30) { tr = 0.78f; tg = 0.46f; tb = 0.04f; }
+                else { tr = 0.80f; tg = 0.14f; tb = 0.14f; }
             }
             draw_text(bx + pad_x, by + pad_y + static_cast<float>(i) * line_h, fsz, lines[i], tr, tg, tb, 1.0f);
         }
@@ -1073,15 +1151,15 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     draw_rounded_rect(px + 3.0f * s, py + top_h, panel_w - 6.0f * s, panel_h - top_h - 3.0f * s,
                       18.0f * s, 0.99f, 0.99f, 0.99f, 0.99f);
 
-    // Top pill tabs: Graphics | Mods | Saves | Controller
-    const char* tab_labels[4] = {"Graphics", "Mods", "Saves", "Controller"};
-    float tab_w = 132.0f * s;
+    // Top pill tabs: Graphics | Mods | Saves | Controller | Divers
+    const char* tab_labels[5] = {"Graphics", "Mods", "Saves", "Controller", "Divers"};
+    float tab_w = 114.0f * s;
     float tab_h = 30.0f * s;
-    float tab_gap = 10.0f * s;
-    float tab_x0 = px + 34.0f * s;
+    float tab_gap = 8.0f * s;
+    float tab_x0 = px + 22.0f * s;
     float tab_y = py + (top_h - tab_h) * 0.5f;
-    float f_tab = 1.55f * s;
-    for (int i = 0; i < 4; ++i) {
+    float f_tab = 1.45f * s;
+    for (int i = 0; i < 5; ++i) {
         float tx = tab_x0 + static_cast<float>(i) * (tab_w + tab_gap);
         bool active = (static_cast<int>(m_tab) == i);
         if (active) {
@@ -1107,11 +1185,11 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     draw_text(px + panel_w - hw - 18.0f * s, py + (top_h - 8.0f * f_hint) * 0.5f, f_hint, tab_hint,
               0.30f, 0.30f, 0.32f, 1.0f);
 
-    // Section title pill ("Graphics" / "Mods" / "Saves" / "Controller")
+    // Section title pill ("Graphics" / "Mods" / "Saves" / "Controller" / "Divers")
     float content_x = px + 18.0f * s;
     float content_w = panel_w - 36.0f * s;
     float sec_y = py + top_h + 12.0f * s;
-    const char* sec_lbl = tab_labels[static_cast<int>(m_tab) % 4];
+    const char* sec_lbl = tab_labels[static_cast<int>(m_tab) % 5];
     float sec_f = 1.95f * s;
     float sec_w = std::max(142.0f * s, measure_text(sec_f, sec_lbl) + 28.0f * s);
     float sec_h = 30.0f * s;
@@ -1130,7 +1208,13 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     if (m_tab == Tab::Graphics) {
         // Top 4 bars: Resolution, Framerate, Vsync, Antialiasing
         char res_buf[48];
+#if defined(__SWITCH__)
+        uint32_t int_w = static_cast<uint32_t>(960.0f * m_settings.render_scale + 0.5f);
+        uint32_t int_h = static_cast<uint32_t>(544.0f * m_settings.render_scale + 0.5f);
+        std::snprintf(res_buf, sizeof(res_buf), "%u * %u", int_w, int_h);
+#else
         std::snprintf(res_buf, sizeof(res_buf), "%u * %u", m_settings.win_width, m_settings.win_height);
+#endif
         std::string fps_str = (m_settings.fps_limit == 0) ? "Unlimited" : (std::to_string(m_settings.fps_limit) + " fps");
         std::string vs_str  = m_settings.vsync ? "on" : "off";
         std::string aa_str  = kAaNames[m_settings.aa_mode % kNumAaModes];
@@ -1169,9 +1253,15 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
 
         // Grouped Overlay Card: "Overlay :" [on/off] + 5 nested white rows
         float ov_y = body_y + 4.0f * (row_h + row_gap) + 2.0f * s;
+#if defined(__SWITCH__)
+        float sub_h = 22.0f * s;
+        float sub_gap = 4.0f * s;
+        float ov_hdr_h = 27.0f * s;
+#else
         float sub_h = 24.0f * s;
         float sub_gap = 5.0f * s;
         float ov_hdr_h = 30.0f * s;
+#endif
         float ov_card_h = ov_hdr_h + 5.0f * (sub_h + sub_gap) + 8.0f * s;
 
         draw_rounded_rect(content_x, ov_y, content_w, ov_card_h, 7.0f * s, 0.84f, 0.84f, 0.84f, 1.0f);
@@ -1462,6 +1552,40 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
         }
         draw_text(list_x + 14.0f * s, leg_y + leg_h - 22.0f * s, f_hint,
                   "Updates in-game menu, HUD & tutorial button icons immediately.", 0.36f, 0.38f, 0.44f, 1.0f);
+    } else if (m_tab == Tab::Misc) {
+        float list_x = content_x + 10.0f * s;
+        float list_w = content_w - 20.0f * s;
+        float row_h = 46.0f * s;
+
+        const bool on = m_settings.photo_mode_enabled;
+        float ry = body_y + 8.0f * s;
+        draw_rounded_rect(list_x, ry, list_w, row_h, 12.0f * s,
+                          0.93f, 0.96f, 1.0f, 1.0f,
+                          2.0f * s, 0.22f, 0.50f, 0.96f, 1.0f);
+        draw_text(list_x + 16.0f * s, ry + (row_h - 8.0f * f_lbl) * 0.5f, f_lbl,
+                  "Mode Photo (Clic Stick Droit) :", 0.10f, 0.10f, 0.12f, 1.0f);
+
+        float pw = 110.0f * s;
+        float ph = 30.0f * s;
+        float pxx = list_x + list_w - pw - 14.0f * s;
+        float pyy = ry + (row_h - ph) * 0.5f;
+        draw_rounded_rect(pxx, pyy, pw, ph, ph * 0.5f,
+                          on ? 0.90f : 0.98f, on ? 0.97f : 0.98f, on ? 0.92f : 0.99f, 1.0f,
+                          1.6f * s,
+                          on ? 0.18f : 0.78f, on ? 0.68f : 0.78f, on ? 0.36f : 0.80f, 1.0f);
+        draw_text_centered(pxx, pyy, pw, ph, 1.50f * s, on ? "On" : "Off",
+                           on ? 0.08f : 0.36f, on ? 0.46f : 0.36f, on ? 0.20f : 0.40f, 1.0f);
+        m_hitboxes.push_back(HitBox{list_x, ry, list_w, row_h, 6, 0, 0});
+
+        // Info card matching Controller tab style
+        float info_y = ry + row_h + 18.0f * s;
+        float info_h = 84.0f * s;
+        draw_rounded_rect(list_x, info_y, list_w, info_h, 12.0f * s, 0.96f, 0.96f, 0.97f, 1.0f,
+                          1.0f * s, 0.85f, 0.85f, 0.88f, 1.0f);
+        draw_text(list_x + 16.0f * s, info_y + 16.0f * s, 1.45f * s,
+                  "Mode Photo : cliquez sur le Stick Droit (R3) en jeu pour figer la scene.", 0.16f, 0.18f, 0.22f, 1.0f);
+        draw_text(list_x + 16.0f * s, info_y + 46.0f * s, 1.45f * s,
+                  "Camera libre, zoom, filtres couleur et flou d'arriere-plan (Bokeh).", 0.34f, 0.36f, 0.42f, 1.0f);
     }
 
     // Subtle status bar at very bottom inside white panel
@@ -1471,6 +1595,146 @@ void OverlayMenu::render(int win_w, int win_h, uint32_t current_fps) {
     }
 
     // Render cleanly to default FB 0
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, win_w, win_h);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    glUseProgram(m_prog);
+    flush_shapes(win_w, win_h);
+    flush_text(win_w, win_h);
+    glBindVertexArray(0);
+}
+
+void OverlayMenu::render_photo_hud(int win_w, int win_h, const PhotoHudState& st) {
+    if (!m_prog || win_w <= 0 || win_h <= 0) return;
+    if (!st.show_help && st.toast_msg.empty() && st.flash_alpha <= 0.001f) return;
+
+    m_shape_verts.clear();
+    m_text_verts.clear();
+    float s = std::clamp(static_cast<float>(win_h) / 720.0f, 0.70f, 2.0f);
+
+    if (st.flash_alpha > 0.001f) {
+        draw_rect(0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h),
+                  1.0f, 1.0f, 1.0f, std::clamp(st.flash_alpha, 0.0f, 0.85f));
+    }
+
+    if (!st.toast_msg.empty()) {
+        float tw = std::min(static_cast<float>(win_w) - 40.0f * s, 540.0f * s);
+        float th = 36.0f * s;
+        float tx = (static_cast<float>(win_w) - tw) * 0.5f;
+        float ty = 20.0f * s;
+        draw_rounded_rect(tx, ty, tw, th, th * 0.5f, 0.98f, 0.99f, 0.98f, 0.95f,
+                          2.0f * s, 0.16f, 0.68f, 0.34f, 1.0f);
+        draw_text_centered(tx, ty, tw, th, 1.50f * s, st.toast_msg, 0.08f, 0.46f, 0.20f, 1.0f);
+    }
+
+    if (st.show_help) {
+        static const char* kFilterNames[9] = {
+            "Normal", "Eclatant", "Chaud", "Froid", "Sepia",
+            "Noir & Blanc", "Pastel", "Neon", "Vintage"
+        };
+        static const char* kBlurNames[5] = {"Off", "25%", "50%", "75%", "100%"};
+
+        // Unified light rounded card on the right side (matching Settings Modal design)
+        constexpr int kRows = 6;
+        float panel_w = std::min(static_cast<float>(win_w) * 0.34f, 385.0f * s);
+        float top_h = 40.0f * s;
+        float row_h = 34.0f * s;
+        float row_gap = 5.0f * s;
+        float body_pad = 12.0f * s;
+        float panel_h = top_h + body_pad * 2.0f + kRows * row_h + (kRows - 1) * row_gap + 6.0f * s;
+        float px = static_cast<float>(win_w) - panel_w - 16.0f * s;
+        float py = 18.0f * s;
+        float outer_r = 18.0f * s;
+
+        // Outer grey shell (#D8D8D8) + white inner card (#FCFCFD)
+        draw_rounded_rect(px, py, panel_w, panel_h, outer_r, 0.84f, 0.84f, 0.84f, 0.94f,
+                          1.8f * s, 0.74f, 0.74f, 0.76f, 0.98f);
+        draw_rounded_rect(px + 3.0f * s, py + top_h, panel_w - 6.0f * s, panel_h - top_h - 3.0f * s,
+                          14.0f * s, 0.98f, 0.98f, 0.99f, 0.93f);
+
+        // Top header pill
+        float pill_w = 136.0f * s;
+        float pill_h = 26.0f * s;
+        draw_rounded_rect(px + 12.0f * s, py + (top_h - pill_h) * 0.5f, pill_w, pill_h, pill_h * 0.5f,
+                          1.0f, 1.0f, 1.0f, 1.0f, 1.8f * s, 0.22f, 0.50f, 0.96f, 1.0f);
+        draw_text_centered(px + 12.0f * s, py + (top_h - pill_h) * 0.5f, pill_w, pill_h, 1.40f * s,
+                           "Mode Photo", 0.08f, 0.08f, 0.12f, 1.0f);
+        draw_text(px + panel_w - 134.0f * s, py + (top_h - 8.0f * 1.15f * s) * 0.5f, 1.15f * s,
+                  "Croix: Reglages", 0.32f, 0.34f, 0.40f, 1.0f);
+
+        char val_zoom[24], val_roll[24], val_focus[24];
+        std::snprintf(val_zoom, sizeof(val_zoom), "%.2fx", st.fov_scale);
+        std::snprintf(val_roll, sizeof(val_roll), "%+.0f deg", st.roll_deg);
+        if (st.focus_level <= 0) std::snprintf(val_focus, sizeof(val_focus), "Auto");
+        else std::snprintf(val_focus, sizeof(val_focus), "Dist %d", st.focus_level);
+
+        const char* labels[kRows] = {
+            "Zoom (FOV)",
+            "Inclinaison",
+            "Filtre Couleur",
+            "Flou Arriere",
+            "Mise au Point",
+            "HUD du Jeu"
+        };
+        std::string values[kRows] = {
+            val_zoom,
+            val_roll,
+            kFilterNames[std::clamp(st.filter_mode, 0, 8)],
+            kBlurNames[std::clamp(st.blur_level, 0, 4)],
+            val_focus,
+            st.hide_hud ? "Masque" : "Visible"
+        };
+
+        float rx = px + body_pad;
+        float rw = panel_w - body_pad * 2.0f;
+        float ry0 = py + top_h + body_pad;
+        float val_pill_w = 138.0f * s;
+        float val_pill_h = row_h - 6.0f * s;
+
+        for (int i = 0; i < kRows; ++i) {
+            float ry = ry0 + static_cast<float>(i) * (row_h + row_gap);
+            bool sel = (st.selected_row == i);
+            if (sel) {
+                draw_rounded_rect(rx, ry, rw, row_h, 10.0f * s, 0.93f, 0.96f, 1.0f, 0.98f,
+                                  1.8f * s, 0.22f, 0.50f, 0.96f, 1.0f);
+            } else {
+                draw_rounded_rect(rx, ry, rw, row_h, 10.0f * s, 0.96f, 0.96f, 0.97f, 0.90f,
+                                  1.0f * s, 0.86f, 0.86f, 0.88f, 0.95f);
+            }
+            draw_text(rx + 12.0f * s, ry + (row_h - 8.0f * 1.32f * s) * 0.5f, 1.32f * s, labels[i],
+                      sel ? 0.08f : 0.20f, sel ? 0.16f : 0.22f, sel ? 0.36f : 0.26f, 1.0f);
+
+            float vpx = rx + rw - val_pill_w - 6.0f * s;
+            float vpy = ry + 3.0f * s;
+            draw_rounded_rect(vpx, vpy, val_pill_w, val_pill_h, val_pill_h * 0.5f,
+                              1.0f, 1.0f, 1.0f, 0.98f,
+                              sel ? 1.5f * s : 1.0f * s,
+                              sel ? 0.22f : 0.80f, sel ? 0.50f : 0.80f, sel ? 0.96f : 0.82f, 1.0f);
+            std::string vtxt = sel ? ("< " + values[i] + " >") : values[i];
+            draw_text_centered(vpx, vpy, val_pill_w, val_pill_h, 1.24f * s, vtxt,
+                               sel ? 0.14f : 0.26f, sel ? 0.38f : 0.28f, sel ? 0.84f : 0.32f, 1.0f);
+        }
+
+        // Unified light bottom controls bar
+        float bar_w = static_cast<float>(win_w) - 32.0f * s;
+        float bar_h = 34.0f * s;
+        float bx = 16.0f * s;
+        float by = static_cast<float>(win_h) - bar_h - 12.0f * s;
+        draw_rounded_rect(bx, by, bar_w, bar_h, bar_h * 0.5f, 0.97f, 0.97f, 0.98f, 0.92f,
+                          1.5f * s, 0.76f, 0.76f, 0.78f, 0.98f);
+        draw_text_centered(bx, by, bar_w, bar_h, 1.25f * s,
+                           "Stick G: Deplacer   Stick D: Camera   L/R: Hauteur   [A] Photo   [X] UI   [+] Reset   [B] Quitter",
+                           0.14f, 0.16f, 0.22f, 1.0f);
+    }
+
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, win_w, win_h);
     glDisable(GL_DEPTH_TEST);
@@ -1537,6 +1801,8 @@ OverlaySettings OverlayMenu::load_config_file(const std::string& path) {
     s.ov_gpu_pct  = get_bool("ov_gpu_pct", s.ov_gpu_pct);
     s.controller_layout = static_cast<uint32_t>(get_num("controller_layout", s.controller_layout)) % 4u;
     s.swap_ab     = get_bool("swap_ab", s.swap_ab);
+    s.cpu_boost   = get_bool("cpu_boost", s.cpu_boost);
+    s.photo_mode_enabled = get_bool("photo_mode_enabled", s.photo_mode_enabled);
     s.active_save = get_str("active_save", s.active_save);
     if (s.active_save.empty()) s.active_save = "Save 1";
     return s;
@@ -1561,6 +1827,8 @@ void OverlayMenu::save_config_file(const OverlaySettings& s, const std::string& 
       << "  \"ov_gpu_pct\": " << (s.ov_gpu_pct ? "true" : "false") << ",\n"
       << "  \"controller_layout\": " << (s.controller_layout % 4u) << ",\n"
       << "  \"swap_ab\": " << (s.swap_ab ? "true" : "false") << ",\n"
+      << "  \"cpu_boost\": " << (s.cpu_boost ? "true" : "false") << ",\n"
+      << "  \"photo_mode_enabled\": " << (s.photo_mode_enabled ? "true" : "false") << ",\n"
       << "  \"active_save\": \"" << s.active_save << "\"\n"
       << "}\n";
 }

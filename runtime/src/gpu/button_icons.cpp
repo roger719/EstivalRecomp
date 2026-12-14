@@ -563,21 +563,67 @@ bool patch_font_atlas_buttons(uint8_t* rgba, uint32_t w, uint32_t h, uint64_t co
 bool patch_standalone_button_sprite(uint8_t* rgba, uint32_t w, uint32_t h,
                                     const uint8_t* raw_bc3, size_t raw_size,
                                     ControllerLayout layout, bool swap_ab) {
-    if (!rgba || !raw_bc3 || w != 32 || h != 32 || raw_size != 1024) return false;
+    if (!rgba || !raw_bc3) return false;
+
+    // 256x128 combat HUD banner (Ui/action.cat#26[1] & #38[6]) with baked PS Triangle icon at (174, 102)
+    if (w == 256 && h == 128 && raw_size == 32768) {
+        if (fnv1a_bytes(raw_bc3, raw_size) != 0xa5d922f327e238b7ULL) return false;
+        if (layout == ControllerLayout::PlayStation) return true;
+
+        constexpr int kBtnSz = 28;
+        uint8_t tmp[kBtnSz * kBtnSz * 4];
+        render_button_glyph_rgba(tmp, kBtnSz, kBtnSz, 0, 0, kBtnSz, kBtnSz,
+                                 ButtonGlyph::Triangle, layout, swap_ab);
+        constexpr int dst_x0 = 160;
+        constexpr int dst_y0 = 88;
+        for (int ly = 0; ly < kBtnSz; ++ly) {
+            int gy = dst_y0 + ly;
+            if (gy < 0 || gy >= static_cast<int>(h)) continue;
+            for (int lx = 0; lx < kBtnSz; ++lx) {
+                int gx = dst_x0 + lx;
+                if (gx < 0 || gx >= static_cast<int>(w)) continue;
+                const uint8_t* s = tmp + (ly * kBtnSz + lx) * 4;
+                if (s[3] == 0) continue;
+                uint8_t* d = rgba + (gy * static_cast<int>(w) + gx) * 4;
+                float sa = static_cast<float>(s[3]) / 255.0f;
+                float da = static_cast<float>(d[3]) / 255.0f;
+                float out_a = sa + da * (1.0f - sa);
+                if (out_a > 1e-4f) {
+                    for (int c = 0; c < 3; ++c) {
+                        float sr = static_cast<float>(s[c]) / 255.0f;
+                        float dr = static_cast<float>(d[c]) / 255.0f;
+                        float oc = (sr * sa + dr * da * (1.0f - sa)) / out_a;
+                        d[c] = static_cast<uint8_t>(clamp01(oc) * 255.0f + 0.5f);
+                    }
+                    d[3] = static_cast<uint8_t>(clamp01(out_a) * 255.0f + 0.5f);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (w != 32 || h != 32 || raw_size != 1024) return false;
 
     uint64_t h64 = fnv1a_bytes(raw_bc3, raw_size);
     ButtonGlyph glyph;
     switch (h64) {
-        case 0x39bde889cc02b3f4ULL: glyph = ButtonGlyph::L;        break;
-        case 0x7a4ce49429593382ULL: glyph = ButtonGlyph::R;        break;
-        case 0x886e9813172302b3ULL: glyph = ButtonGlyph::Circle;   break;
-        case 0x4e445767d21cdf90ULL: glyph = ButtonGlyph::Square;   break;
-        case 0x8ebd83db1c9715e8ULL: glyph = ButtonGlyph::Triangle; break;
+        case 0x0c0fa572c9831cebULL: glyph = ButtonGlyph::Cross;    break; // ic_batu_64
+        case 0x886e9813172302b3ULL: glyph = ButtonGlyph::Circle;   break; // ic_maru_64
+        case 0x4e445767d21cdf90ULL: glyph = ButtonGlyph::Square;   break; // ic_sikaku_64
+        case 0x8ebd83db1c9715e8ULL: glyph = ButtonGlyph::Triangle; break; // ic_sankaku_64
+        case 0x39bde889cc02b3f4ULL: glyph = ButtonGlyph::L;        break; // ic_l1_64
+        case 0x7a4ce49429593382ULL: glyph = ButtonGlyph::R;        break; // ic_r1_64
+        case 0xbab1b377d8dae598ULL: glyph = ButtonGlyph::R2;       break; // ic_r2_64
+        case 0x3056b011296e030eULL: glyph = ButtonGlyph::Select;   break; // ic_select_64
+        case 0xc792f5efa044937bULL: glyph = ButtonGlyph::Start;    break; // ic_start_64
+        case 0xf179d666179295feULL: glyph = ButtonGlyph::Select;   break; // ic_select_64_efe
+        case 0x0570e1bed9074cf9ULL: glyph = ButtonGlyph::Start;    break; // ic_start_64_efe
+        case 0xac972c64f7725ff6ULL: glyph = ButtonGlyph::R3;       break; // ic_sticr_64_efe
         default: return false;
     }
 
     if (layout == ControllerLayout::PlayStation) {
-        if (swap_ab && glyph == ButtonGlyph::Circle) {
+        if (swap_ab && (glyph == ButtonGlyph::Circle || glyph == ButtonGlyph::Cross)) {
             render_button_glyph_rgba(rgba, 32, 32, 0, 0, 32, 32, glyph, layout, true);
         }
         return true;

@@ -3,6 +3,8 @@
 #include <string>
 #include <functional>
 #include <unordered_map>
+#include <array>
+#include <atomic>
 #include "cpu_context.h"
 #include "pal/pal_memory.h"
 
@@ -23,7 +25,17 @@ public:
 
 private:
     HLERegistry();
+    struct FlatSlot {
+        uint32_t nid = 0;
+        const HleHandlerFn* fn = nullptr;
+    };
+    static constexpr uint32_t kFlatTableSize = 2048;
+    static constexpr uint32_t kFlatTableMask = kFlatTableSize - 1;
+    void seal_fast_table();
+
     std::unordered_map<uint32_t, HleHandlerFn> m_handlers;
     std::unordered_map<uint32_t, HleInfo> m_info;
+    std::array<FlatSlot, kFlatTableSize> m_flat_table{};
+    std::atomic<bool> m_sealed{false};
     size_t m_call_count = 0;
 };

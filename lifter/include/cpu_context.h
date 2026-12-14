@@ -222,5 +222,37 @@ struct CPUContext {
     }
 };
 
+#include <atomic>
+
+struct ExclusiveMonitor {
+    std::atomic<uint32_t> addr{0xFFFFFFFFu};
+    std::atomic<uint32_t> owner{0u};
+
+    inline void mark_exclusive(uint32_t a, uint32_t thread_id) {
+        addr.store(a, std::memory_order_release);
+        owner.store(thread_id, std::memory_order_release);
+    }
+
+    inline bool check_and_clear_exclusive(uint32_t a, uint32_t thread_id) {
+        uint32_t cur_addr = addr.load(std::memory_order_acquire);
+        uint32_t cur_owner = owner.load(std::memory_order_acquire);
+        if (cur_addr == a && cur_owner == thread_id) {
+            addr.store(0xFFFFFFFFu, std::memory_order_release);
+            owner.store(0u, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    inline void clear_exclusive(uint32_t thread_id) {
+        if (owner.load(std::memory_order_acquire) == thread_id) {
+            addr.store(0xFFFFFFFFu, std::memory_order_release);
+            owner.store(0u, std::memory_order_release);
+        }
+    }
+};
+
+extern ExclusiveMonitor g_exclusive_monitor;
+
 // Prototype du pointeur de fonction liftée HLE
 typedef void (*HostFnPtr)(CPUContext* ctx);

@@ -24,6 +24,34 @@
 #include <random>
 #include <cmath>
 #include <atomic>
+#if defined(__SWITCH__)
+#include <pthread.h>
+#endif
+
+static void spawn_detached_thread(std::function<void()> fn, size_t stack_bytes = 1024 * 1024) {
+#if defined(__SWITCH__)
+    auto* heap_fn = new std::function<void()>(std::move(fn));
+    pthread_t th{};
+    pthread_attr_t attr{};
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack_bytes);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, [](void* arg) -> void* {
+        auto* f = static_cast<std::function<void()>*>(arg);
+        (*f)();
+        delete f;
+        return nullptr;
+    }, heap_fn);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        delete heap_fn;
+        std::cerr << "[-] [Switch] pthread_create failed rc=" << rc << "\n";
+    }
+#else
+    (void)stack_bytes;
+    std::thread(std::move(fn)).detach();
+#endif
+}
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -220,6 +248,15 @@ struct GuestThread {
     uint32_t stack_va;
 };
 
+extern uint32_t gpu_poll_touch_points(uint8_t ids[8], int16_t xs[8], int16_t ys[8]);
+
+struct FreeMemBlock {
+    uint32_t va;
+    size_t size;
+    uint32_t type;
+};
+static std::vector<FreeMemBlock> g_free_mem_blocks;
+
 static std::unordered_map<uint32_t, MemBlock> g_mem_blocks;
 static std::unordered_map<uint32_t, SceMspaceArena> g_mspace_arenas;
 static std::unordered_map<uint32_t, GuestThread> g_guest_threads;
@@ -229,7 +266,11 @@ static int g_next_fd = 0x2001;
 
 static uint32_t g_next_uid = 0x1001;
 static uint32_t g_next_alloc_va = 0x82200000;
+#if defined(__SWITCH__)
+static uint32_t g_next_cdram_va = 0x74000000; // Fits inside 896 MB ASLR-safe Switch window [0x74000000..0xAC000000)
+#else
 static uint32_t g_next_cdram_va = 0x60000000;
+#endif
 
 inline uint32_t float_to_u32(float f) {
     uint32_t u;
@@ -241,7 +282,11 @@ inline float u32_to_float(uint32_t u) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+#if defined(__SWITCH__)
+static uint32_t g_heap_ptr = 0xA0000000; // Fits inside 896 MB ASLR-safe Switch window [0x74000000..0xAC000000)
+#else
 static uint32_t g_heap_ptr = 0xB0000000;
+#endif
 static uint32_t g_gxm_heap_va = 0x88500000;
 static std::mutex g_alloc_mtx;
 
@@ -264,11 +309,21 @@ inline std::string resolve_vfs_path(const std::string& vita_path) {
     } else if (path.rfind("app0:", 0) == 0) {
         path = path.substr(5);
     } else if (path.rfind("savedata0:/", 0) == 0) {
-        std::filesystem::create_directories("savedata");
+        std::error_code ec;
+        std::filesystem::create_directories("savedata", ec);
         return "savedata/" + path.substr(11);
     } else if (path.rfind("savedata0:", 0) == 0) {
-        std::filesystem::create_directories("savedata");
+        std::error_code ec;
+        std::filesystem::create_directories("savedata", ec);
         return "savedata/" + path.substr(10);
+    } else if (path.rfind("addcont0:/", 0) == 0 || path.rfind("addcont0:", 0) == 0) {
+        std::string sub = (path.rfind("addcont0:/", 0) == 0) ? path.substr(10) : path.substr(9);
+        std::error_code ec;
+        std::string p1 = "game_data/addcont/" + sub;
+        if (std::filesystem::exists(p1, ec)) return p1;
+        std::string p2 = "game_data/Senran Kagura - Estival Versus (USA)/addcont/PCSE00787/" + sub;
+        if (std::filesystem::exists(p2, ec)) return p2;
+        return p1;
     }
     // Check enabled rePatch / mods/ overrides first (transparent Vita rePatch VFS layer)
     std::string mod_path = ModManager::instance().resolve_override(path);
@@ -430,7 +485,8 @@ HLERegistry::HLERegistry() {
         ctx->r[0] = 0;
     });
     register_handler(0xE61453B0, "SceAppUtil", "sceAppUtilSaveDataMount", [](CPUContext* ctx, PALMemory&) {
-        std::filesystem::create_directories("savedata");
+        std::error_code ec;
+        std::filesystem::create_directories("savedata", ec);
         ctx->r[0] = 0;
     });
     register_handler(0xEB720402, "SceAppUtil", "sceAppUtilSaveDataUmount", [](CPUContext* ctx, PALMemory&) { ctx->r[0] = 0; });
@@ -438,7 +494,8 @@ HLERegistry::HLERegistry() {
         uint32_t slot_id = ctx->r[0];
         uint32_t param_ptr = ctx->r[1];
         std::string dir = "savedata/slot_" + std::to_string(slot_id);
-        std::filesystem::create_directories(dir);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
         std::vector<uint8_t> buf(0x34C, 0);
         if (param_ptr >= 0x10000 && !mem.is_invalid_range(param_ptr, buf.size())) {
             std::memcpy(buf.data(), mem.get_base() + param_ptr, buf.size());
@@ -454,13 +511,14 @@ HLERegistry::HLERegistry() {
         ctx->r[0] = 0;
     });
     auto savedata_slot_file = [](uint32_t slot_id) -> std::filesystem::path {
+        std::error_code ec;
         std::filesystem::path pfile = "savedata/slot_" + std::to_string(slot_id) + "/param.bin";
-        if (std::filesystem::exists(pfile)) return pfile;
+        if (std::filesystem::exists(pfile, ec)) return pfile;
         char buf[64];
         std::snprintf(buf, sizeof(buf), "savedata/savedata%03u.dat", slot_id);
-        if (std::filesystem::exists(buf)) return buf;
+        if (std::filesystem::exists(buf, ec)) return buf;
         std::snprintf(buf, sizeof(buf), "savedata/sysdata%03u.dat", slot_id);
-        if (std::filesystem::exists(buf)) return buf;
+        if (std::filesystem::exists(buf, ec)) return buf;
         return {};
     };
     auto savedata_slot_exists = [savedata_slot_file](uint32_t slot_id) -> bool {
@@ -558,7 +616,8 @@ HLERegistry::HLERegistry() {
         uint32_t slot_id = ctx->r[0];
         uint32_t param_ptr = ctx->r[1];
         std::string dir = "savedata/slot_" + std::to_string(slot_id);
-        std::filesystem::create_directories(dir);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
         std::vector<uint8_t> buf(0x34C, 0);
         if (param_ptr >= 0x10000 && !mem.is_invalid_range(param_ptr, buf.size())) {
             std::memcpy(buf.data(), mem.get_base() + param_ptr, buf.size());
@@ -648,8 +707,9 @@ HLERegistry::HLERegistry() {
         uint32_t req_kb_ptr = (ctx->r[13] >= 0x10000) ? mem.read32(ctx->r[13]) : 0;
         uint32_t slot_id = (slot_ptr >= 0x10000) ? mem.read32(slot_ptr) : 0;
         std::string sdir = "savedata/slot_" + std::to_string(slot_id);
-        std::filesystem::create_directories(sdir);
-        if (!std::filesystem::exists(sdir + "/param.bin")) {
+        std::error_code ec_dir;
+        std::filesystem::create_directories(sdir, ec_dir);
+        if (!std::filesystem::exists(sdir + "/param.bin", ec_dir)) {
             std::vector<uint8_t> z(0x34C, 0);
             std::ofstream pf(sdir + "/param.bin", std::ios::binary);
             if (pf) pf.write(reinterpret_cast<const char*>(z.data()), z.size());
@@ -665,9 +725,15 @@ HLERegistry::HLERegistry() {
                     std::filesystem::path out_p = std::filesystem::path("savedata") / rel;
                     std::error_code ec;
                     std::filesystem::create_directories(out_p.parent_path(), ec);
+                    // IMPORTANT (Switch Horizon OS): Never pass mem.get_base() + buf_va directly to
+                    // ofstream::write / fsFileWrite! Horizon IPC temporarily locks the source 4 KB pages
+                    // as Read-Only (Perm_R) during the SD card write, causing a Level-3 Write Permission
+                    // Fault (ESR=0x9200004f) if another guest thread writes to the same .bss 4 KB page!
+                    std::vector<uint8_t> host_buf(buf_sz);
+                    std::memcpy(host_buf.data(), mem.get_base() + buf_va, buf_sz);
                     std::ofstream of(out_p, std::ios::binary | std::ios::trunc);
                     if (of) {
-                        of.write(reinterpret_cast<const char*>(mem.get_base() + buf_va), buf_sz);
+                        of.write(reinterpret_cast<const char*>(host_buf.data()), host_buf.size());
                         std::cout << "[SceAppUtil] Saved " << out_p.string() << " (" << buf_sz << " bytes)\n";
                     }
                 }
@@ -1364,7 +1430,22 @@ static uint32_t g_display_queue_cb_size = 0;
         // Match PS Vita's 3 game CPU cores and execute jobs in FIFO order to avoid
         // starving early-joined jobs or thrashing shared guest LwMutexes in heavy combat.
         for (int w = 0; w < 3; ++w) {
-            std::thread([]() {
+            spawn_detached_thread([w]() {
+#if defined(__SWITCH__)
+                // Horizon OS pins all new pthreads to Core 0 by default! Explicitly distribute
+                // the 3 SceUlt combat workers onto Core 1 & Core 2 (lower priority than Core 2
+                // Async GL at 0x2B) so Core 1 is no longer sitting 100% idle in 3D combat!
+                if (w == 0) {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
+                } else if (w == 1) {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, (1u << 1) | (1u << 2));
+                    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2E);
+                } else {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, (1u << 0) | (1u << 1));
+                }
+#else
+                (void)w;
+#endif
                 while (true) {
                     UltJob job{};
                     {
@@ -1398,7 +1479,7 @@ static uint32_t g_display_queue_cb_size = 0;
                     }
                     job.st->cv.notify_all();
                 }
-            }).detach();
+            }, 1024 * 1024);
         }
     };
 
@@ -1766,23 +1847,60 @@ static uint32_t g_display_queue_cb_size = 0;
         ctx->r[0] = 0;
     });
     register_handler(0x169A1D58, "SceTouch", "sceTouchRead", [](CPUContext* ctx, PALMemory& mem) {
+        uint32_t port = ctx->r[0];
         uint32_t data_ptr = ctx->r[1];
         uint32_t nbufs = ctx->r[2];
-        if (data_ptr >= 0x10000) {
-            // SceTouchData is roughly 112 bytes. Just write 0 to reportNum (offset 8) for each buffer.
+        if (nbufs == 0) { ctx->r[0] = 0; return; }
+        if (nbufs > 64) nbufs = 64;
+
+        uint8_t ids[8] = {};
+        int16_t xs[8] = {};
+        int16_t ys[8] = {};
+        uint32_t count = (port == 0) ? gpu_poll_touch_points(ids, xs, ys) : 0u;
+        if (count > 8) count = 8;
+
+        auto now_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+
+        // PS Vita SceTouchData layout = 144 bytes (0x90):
+        // +0x00: uint64_t timeStamp
+        // +0x08: uint32_t status (0)
+        // +0x0C: uint32_t reportNum (0..8)
+        // +0x10: SceTouchReport report[8] (16 bytes each: u8 id, u8 force, i16 x, i16 y, u8 res[8], u16 info)
+        constexpr uint32_t kTouchDataSize = 144u;
+        if (data_ptr >= 0x10000 && !mem.is_invalid_range(data_ptr, static_cast<size_t>(nbufs) * kTouchDataSize)) {
+            uint8_t zero16[16] = {};
             for (uint32_t i = 0; i < nbufs; ++i) {
-                mem.write16(data_ptr + i * 112 + 8, 0); // reportNum = 0
+                uint32_t base = data_ptr + i * kTouchDataSize;
+                mem.write64(base + 0x00, now_us);
+                mem.write32(base + 0x08, 0u);
+                mem.write32(base + 0x0C, count);
+                for (uint32_t r = 0; r < count; ++r) {
+                    uint32_t rb = base + 0x10 + r * 16u;
+                    mem.write_bytes(rb, zero16, 16);
+                    mem.write8(rb + 0x00, ids[r]);
+                    mem.write8(rb + 0x01, 64u); // force (1..128)
+                    mem.write16(rb + 0x02, static_cast<uint16_t>(xs[r]));
+                    mem.write16(rb + 0x04, static_cast<uint16_t>(ys[r]));
+                }
             }
         }
-        ctx->r[0] = nbufs; // Return number of buffers read
+        ctx->r[0] = nbufs;
     });
     register_handler(0x10A2CA25, "SceTouch", "sceTouchGetPanelInfo", [](CPUContext* ctx, PALMemory& mem) {
         uint32_t info_ptr = ctx->r[1];
-        if (info_ptr >= 0x10000) {
-            mem.write16(info_ptr + 0, 0); // minX
-            mem.write16(info_ptr + 2, 0); // minY
-            mem.write16(info_ptr + 4, 1919); // maxX
-            mem.write16(info_ptr + 6, 1087); // maxY
+        if (info_ptr >= 0x10000 && !mem.is_invalid_range(info_ptr, 0x14)) {
+            mem.write16(info_ptr + 0x00, 0);    // minAaX
+            mem.write16(info_ptr + 0x02, 0);    // minAaY
+            mem.write16(info_ptr + 0x04, 1919); // maxAaX
+            mem.write16(info_ptr + 0x06, 1087); // maxAaY
+            mem.write16(info_ptr + 0x08, 0);    // minDispX
+            mem.write16(info_ptr + 0x0A, 0);    // minDispY
+            mem.write16(info_ptr + 0x0C, 1919); // maxDispX
+            mem.write16(info_ptr + 0x0E, 1087); // maxDispY
+            mem.write8(info_ptr + 0x10, 1);     // minForce
+            mem.write8(info_ptr + 0x11, 128);   // maxForce
         }
         ctx->r[0] = 0;
     });
@@ -2511,12 +2629,14 @@ static uint32_t g_display_queue_cb_size = 0;
         float xScale  = ctx->vfp.s[1];
         float yOffset = ctx->vfp.s[2];
         float yScale  = ctx->vfp.s[3];
+        float zOffset = ctx->vfp.s[4];
+        float zScale  = ctx->vfp.s[5];
         float vx = xOffset - std::fabs(xScale);
         float vy = yOffset - std::fabs(yScale);
         float vw = std::fabs(xScale) * 2.0f;
         float vh = std::fabs(yScale) * 2.0f;
         if (vw > 0.0f && vh > 0.0f && vw <= 2048.0f && vh <= 2048.0f) {
-            GPURenderer::instance().set_viewport(vx, vy, vw, vh, 0.0f, 1.0f);
+            GPURenderer::instance().set_viewport(vx, vy, vw, vh, zOffset, zScale);
         }
         ctx->r[0] = 0;
     });
@@ -2665,7 +2785,7 @@ static uint32_t g_display_queue_cb_size = 0;
             g_v_ubuf_va = gxm_alloc(0x10000, mem);
             std::memset(mem.get_base() + g_v_ubuf_va, 0, 0x10000);
         } else {
-            std::memset(mem.get_base() + g_v_ubuf_va, 0, 0x400);
+            std::memset(mem.get_base() + g_v_ubuf_va, 0, 0x1000);
         }
         if (ctx->r[1] != 0) {
             mem.write32(ctx->r[1], g_v_ubuf_va);
@@ -2753,7 +2873,11 @@ static uint32_t g_display_queue_cb_size = 0;
         }
         if (data_va == 0 && depth_surf_va >= 0x10000) {
             uint32_t d_va = mem.read32(depth_surf_va + 0x08);
+#if defined(__SWITCH__)
+            data_va = (d_va >= 0x10000) ? d_va : 0x7FFF0000u;
+#else
             data_va = (d_va >= 0x10000) ? d_va : 0x5FFF0000u;
+#endif
             w = 512;
             h = 512;
             is_depth_only = true;
@@ -2932,8 +3056,17 @@ static uint32_t g_display_queue_cb_size = 0;
         GPURenderer::instance().poll_ctrl_state(ctrl_st);
         static bool s_auto_press = (std::getenv("SK_AUTO_PRESS") != nullptr && std::string(std::getenv("SK_AUTO_PRESS")) == "1");
         static std::atomic<uint32_t> s_ctrl_poll_cnt{0};
+        static std::atomic<bool> s_boot_skip_done{false};
         uint32_t poll_n = ++s_ctrl_poll_cnt;
         uint32_t buttons = ctrl_st.buttons;
+        if (!s_boot_skip_done.load(std::memory_order_relaxed)) {
+            if (buttons != 0 || poll_n >= 400 || GPURenderer::instance().is_title_reached()) {
+                s_boot_skip_done.store(true, std::memory_order_release);
+            } else if (poll_n >= 4 && (poll_n % 6) < 2) {
+                // Skip startup brand logos automatically until the title screen renders
+                buttons |= 0x00004008u; // SCE_CTRL_CROSS | SCE_CTRL_START
+            }
+        }
         if (s_auto_press && ((poll_n >= 140 && poll_n <= 148) ||
                              (poll_n >= 210 && poll_n <= 218) ||
                              (poll_n >= 280 && poll_n <= 288) ||
@@ -3069,6 +3202,21 @@ static uint32_t g_display_queue_cb_size = 0;
 
     register_handler(0x12FB1767, "SceAudio", "sceAudioOutGetAdopt", [](CPUContext* ctx, PALMemory& mem) {
         ctx->r[0] = 1;
+    });
+
+    // SceAudioIn (microphone checks in Dressing Room View / Intimacy mode)
+    register_handler(0x566AC433, "SceAudioIn", "sceAudioInGetAdopt", [](CPUContext* ctx, PALMemory&) {
+        ctx->r[0] = 0; // No microphone adopted
+    });
+    register_handler(0x2F940377, "SceAudioIn", "sceAudioInGetStatus", [](CPUContext* ctx, PALMemory&) {
+        ctx->r[0] = 1; // SCE_AUDIO_IN_GETSTATUS_MUTE
+    });
+    register_handler(0x10B5765F, "SceAppMgrUser", "sceAppMgrReceiveSystemEvent", [](CPUContext* ctx, PALMemory& mem) {
+        if (ctx->r[0] >= 0x10000 && !mem.is_invalid_range(ctx->r[0], 4)) mem.write32(ctx->r[0], 0);
+        ctx->r[0] = 0x80800018; // SCE_APPMGR_ERROR_NO_EVENT
+    });
+    register_handler(0xE352B29C, "SceAppMgrUser", "sceAppMgrSetNetworkDisconnectionWarningDialogState", [](CPUContext* ctx, PALMemory&) {
+        ctx->r[0] = 0;
     });
 
     // VFS I/O
@@ -3376,7 +3524,18 @@ static uint32_t g_display_queue_cb_size = 0;
 
             uint32_t entry_func_va = t.entry_va & ~1u;
 
-            std::thread th([&mem, uid, entry_func_va, arglen, guest_arg_ptr, sp_thread]() {
+            spawn_detached_thread([&mem, uid, entry_func_va, arglen, guest_arg_ptr, sp_thread]() {
+#if defined(__SWITCH__)
+                // Keep GpuFunc/CpuFunc on Core 0 (with Core 1 spillover for CpuFunc), and offload
+                // auxiliary guest threads (audio, loader, timers) onto Core 1/2 so Core 0 stays free.
+                if (uid == g_gpu_thread_uid.load(std::memory_order_acquire)) {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 1u << 0);
+                } else if (uid == g_cpu_thread_uid.load(std::memory_order_acquire)) {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, (1u << 0) | (1u << 1));
+                } else {
+                    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, (1u << 1) | (1u << 2));
+                }
+#endif
                 CPUContext thread_ctx;
                 thread_ctx.mem_base = mem.get_base();
                 thread_ctx.thread_id = uid;
@@ -3396,8 +3555,7 @@ static uint32_t g_display_queue_cb_size = 0;
                     g_guest_threads[uid].finished = true;
                 }
                 g_threads_cv.notify_all();
-            });
-            th.detach();
+            }, 1024 * 1024);
 
             ctx->r[0] = 0;
         } else {
@@ -4813,26 +4971,48 @@ static uint32_t g_display_queue_cb_size = 0;
         uint32_t uid;
         uint32_t base = 0;
         size_t aligned_size = (size + 0xFFF) & ~0xFFF;
+        size_t alloc_step = (type == 0x09408060) ? ((aligned_size + 0xFFFF) & ~0xFFFF)
+                                                 : ((aligned_size + 0xFFFFF) & ~0xFFFFF);
+        bool reused = false;
         {
             std::lock_guard<std::mutex> lk(g_alloc_mtx);
             uid = g_next_uid++;
-            if (type == 0x09408060) {
+            // Best-fit reuse from freed blocks (prevents CDRAM/LPDDR bump allocator from overflowing
+            // across level transitions in the 896 MB Switch window!)
+            size_t best_idx = g_free_mem_blocks.size();
+            size_t best_sz = ~size_t(0);
+            for (size_t i = 0; i < g_free_mem_blocks.size(); ++i) {
+                const auto& fb = g_free_mem_blocks[i];
+                if (fb.type == type && fb.size >= alloc_step && fb.size < best_sz) {
+                    best_sz = fb.size;
+                    best_idx = i;
+                }
+            }
+            if (best_idx < g_free_mem_blocks.size()) {
+                base = g_free_mem_blocks[best_idx].va;
+                alloc_step = g_free_mem_blocks[best_idx].size;
+                g_free_mem_blocks.erase(g_free_mem_blocks.begin() + best_idx);
+                reused = true;
+            } else if (type == 0x09408060) {
                 base = g_next_cdram_va;
-                g_next_cdram_va += (aligned_size + 0xFFFF) & ~0xFFFF;
+                g_next_cdram_va += alloc_step;
             } else {
-                if (g_next_alloc_va + aligned_size >= 0x8F000000 && g_next_alloc_va < 0x90000000) {
+                if (g_next_alloc_va + aligned_size >= 0x88400000 && g_next_alloc_va < 0x90000000) {
                     g_next_alloc_va = 0x90000000;
                 }
                 base = g_next_alloc_va;
-                g_next_alloc_va += (aligned_size + 0xFFFFF) & ~0xFFFFF;
+                g_next_alloc_va += alloc_step;
             }
+            mem.commit(base, aligned_size, MemoryProt::ReadWrite);
+            if (reused && !mem.is_invalid_range(base, aligned_size)) {
+                std::memset(mem.get_base() + base, 0, aligned_size);
+            }
+            g_mem_blocks[uid] = MemBlock{base, alloc_step, type, name};
         }
 
-        mem.commit(base, aligned_size, MemoryProt::ReadWrite);
-        g_mem_blocks[uid] = MemBlock{base, aligned_size, type, name};
-
         std::cout << "[SceSysmem] Alloc \"" << name << "\" type=0x" << std::hex << type
-                  << " size=0x" << size << " -> base=0x" << base << " uid=0x" << uid << std::dec << "\n";
+                  << " size=0x" << size << " -> base=0x" << base << " uid=0x" << uid
+                  << (reused ? " (reused)" : "") << std::dec << "\n";
 
         ctx->r[0] = uid;
     });
@@ -4840,8 +5020,10 @@ static uint32_t g_display_queue_cb_size = 0;
     register_handler(0xB8EF5818, "SceSysmem", "sceKernelGetMemBlockBase", [](CPUContext* ctx, PALMemory& mem) {
         uint32_t uid = ctx->r[0];
         uint32_t basep_ptr = ctx->r[1];
-        if (g_mem_blocks.count(uid) && basep_ptr != 0) {
-            mem.write32(basep_ptr, g_mem_blocks[uid].va);
+        std::lock_guard<std::mutex> lk(g_alloc_mtx);
+        auto it = g_mem_blocks.find(uid);
+        if (it != g_mem_blocks.end() && basep_ptr != 0) {
+            mem.write32(basep_ptr, it->second.va);
             ctx->r[0] = 0;
         } else {
             ctx->r[0] = 0x80020001;
@@ -4850,9 +5032,17 @@ static uint32_t g_display_queue_cb_size = 0;
 
     register_handler(0xA91E15EE, "SceSysmem", "sceKernelFreeMemBlock", [](CPUContext* ctx, PALMemory& mem) {
         uint32_t uid = ctx->r[0];
-        if (g_mem_blocks.count(uid)) {
-            mem.uncommit(g_mem_blocks[uid].va, g_mem_blocks[uid].size);
-            g_mem_blocks.erase(uid);
+        std::lock_guard<std::mutex> lk(g_alloc_mtx);
+        auto it = g_mem_blocks.find(uid);
+        if (it != g_mem_blocks.end()) {
+            uint32_t va = it->second.va;
+            size_t sz = it->second.size;
+            uint32_t ty = it->second.type;
+#if !defined(__SWITCH__)
+            mem.uncommit(va, sz);
+#endif
+            g_free_mem_blocks.push_back(FreeMemBlock{va, sz, ty});
+            g_mem_blocks.erase(it);
             ctx->r[0] = 0;
         } else {
             ctx->r[0] = 0x80020001;
@@ -4887,88 +5077,104 @@ static uint32_t g_display_queue_cb_size = 0;
         }
         ctx->r[0] = 0;
     });
+
+    seal_fast_table();
 }
 
 static std::mutex g_registry_mtx;
 
+void HLERegistry::seal_fast_table() {
+    std::lock_guard<std::mutex> lock(g_registry_mtx);
+    m_flat_table.fill(FlatSlot{0, nullptr});
+    if (m_handlers.size() >= (kFlatTableSize * 3) / 4) {
+        m_sealed.store(false, std::memory_order_release);
+        return;
+    }
+    for (const auto& kv : m_handlers) {
+        uint32_t idx = (kv.first * 2654435761u) >> 21;
+        while (m_flat_table[idx].fn != nullptr) {
+            idx = (idx + 1u) & kFlatTableMask;
+        }
+        m_flat_table[idx].nid = kv.first;
+        m_flat_table[idx].fn = &kv.second;
+    }
+    m_sealed.store(true, std::memory_order_release);
+}
+
 void HLERegistry::register_handler(uint32_t nid, const std::string& lib, const std::string& name, HleHandlerFn fn) {
     std::lock_guard<std::mutex> lock(g_registry_mtx);
-    m_handlers[nid] = fn;
+    m_sealed.store(false, std::memory_order_release);
+    m_handlers[nid] = std::move(fn);
     m_info[nid] = HleInfo{nid, lib, name};
 }
 
 void HLERegistry::dispatch(CPUContext* ctx, PALMemory& mem, uint32_t nid, uint32_t stub_va) {
-    HleHandlerFn fn;
-    std::string lib = "UnknownLib";
-    std::string name = "UnknownFunc";
-
-    {
+    HleHandlerFn fn_copy;
+    const HleHandlerFn* fn_ptr = nullptr;
+    if (__builtin_expect(m_sealed.load(std::memory_order_acquire), 1)) {
+        uint32_t idx = (nid * 2654435761u) >> 21;
+        for (;;) {
+            const FlatSlot& slot = m_flat_table[idx];
+            if (__builtin_expect(slot.fn == nullptr, 0)) break;
+            if (__builtin_expect(slot.nid == nid, 1)) {
+                fn_ptr = slot.fn;
+                break;
+            }
+            idx = (idx + 1u) & kFlatTableMask;
+        }
+    } else {
         std::lock_guard<std::mutex> lock(g_registry_mtx);
-        if (m_info.count(nid)) {
-            lib = m_info[nid].library;
-            name = m_info[nid].name;
+        auto it = m_handlers.find(nid);
+        if (it != m_handlers.end()) { fn_copy = it->second; fn_ptr = &fn_copy; }
+    }
+
+    static const bool trace_hle  = (std::getenv("SK_TRACE_HLE")  != nullptr && std::string(std::getenv("SK_TRACE_HLE"))  == "1");
+    static const bool trace_main = (std::getenv("SK_TRACE_MAIN") != nullptr && std::string(std::getenv("SK_TRACE_MAIN")) == "1");
+    static const bool trace_np   = (std::getenv("SK_TRACE_NP")   != nullptr && std::string(std::getenv("SK_TRACE_NP"))   == "1");
+
+    if (__builtin_expect(trace_hle || trace_main || trace_np, 0)) {
+        uint64_t call_id = ++m_call_count;
+        std::string lib = "UnknownLib", name = "UnknownFunc";
+        {
+            std::lock_guard<std::mutex> lock(g_registry_mtx);
+            auto iit = m_info.find(nid);
+            if (iit != m_info.end()) { lib = iit->second.library; name = iit->second.name; }
         }
-        if (m_handlers.count(nid)) {
-            fn = m_handlers[nid];
+        HLETracker::last_hle_name() = lib + "::" + name;
+        HLETracker::last_hle_id() = call_id;
+        HLETracker::current_ctx() = ctx;
+
+        static std::atomic<int> s_post_np_trace{0};
+        bool is_noisy = (nid == 0x6DC1F0D8 || nid == 0x9F87712D || nid == 0xF99ED5AC || nid == 0x72293931 ||
+                         nid == 0x46E7BE7B || nid == 0x91FA6614 || nid == 0x67E7AB83 || nid == 0x10A2CA25 ||
+                         nid == 0x169A1D58 || nid == 0xBDB32767 || nid == 0xEC94DFF7 || nid == 0x83C0E2AF ||
+                         nid == 0x4CB87CA7 || nid == 0x5E86319A || nid == 0x3B0AE9A9 || nid == 0xEE0DBED9);
+        bool trace_post_np = (trace_np && g_np_thread_started.load() && !is_noisy &&
+                              (ctx->thread_id == 0x1005 || ctx->thread_id == 0x1000) &&
+                              s_post_np_trace.fetch_add(1) < 50);
+
+        if (trace_hle || (trace_main && ctx->thread_id == 0x1000) || trace_post_np) {
+            static std::mutex g_dispatch_mtx;
+            std::lock_guard<std::mutex> lock(g_dispatch_mtx);
+            std::cout << "[HLE #" << call_id << " tid=0x" << std::hex << ctx->thread_id << "] " << lib << "::" << name
+                      << " (0x" << std::uppercase << std::setfill('0') << std::setw(8) << nid << ") "
+                      << "LR=0x" << ctx->r[14]
+                      << " r0=0x" << ctx->r[0]
+                      << " r1=0x" << ctx->r[1]
+                      << " r2=0x" << ctx->r[2]
+                      << " r3=0x" << ctx->r[3] << std::dec << "\n";
         }
     }
 
-    uint64_t call_id = ++m_call_count;
-    HLETracker::last_hle_name() = lib + "::" + name;
-    HLETracker::last_hle_id() = call_id;
-    HLETracker::current_ctx() = ctx;
-
-    static bool trace_hle = (std::getenv("SK_TRACE_HLE") != nullptr && std::string(std::getenv("SK_TRACE_HLE")) == "1");
-    static bool trace_main = (std::getenv("SK_TRACE_MAIN") != nullptr && std::string(std::getenv("SK_TRACE_MAIN")) == "1");
-
-    static bool trace_np = (std::getenv("SK_TRACE_NP") != nullptr && std::string(std::getenv("SK_TRACE_NP")) == "1");
-    static std::atomic<int> s_post_np_trace{0};
-    bool is_noisy = (nid == 0x6DC1F0D8 || nid == 0x9F87712D || nid == 0xF99ED5AC || nid == 0x72293931 ||
-                     nid == 0x46E7BE7B || nid == 0x91FA6614 || nid == 0x67E7AB83 || nid == 0x10A2CA25 ||
-                     nid == 0x169A1D58 || nid == 0xBDB32767 || nid == 0xEC94DFF7 || nid == 0x83C0E2AF ||
-                     nid == 0x4CB87CA7 || nid == 0x5E86319A || nid == 0x3B0AE9A9 || nid == 0xEE0DBED9);
-    bool trace_post_np = (trace_np && g_np_thread_started.load() && !is_noisy &&
-                          (ctx->thread_id == 0x1005 || ctx->thread_id == 0x1000) &&
-                          s_post_np_trace.fetch_add(1) < 50);
-
-    if (trace_hle || (trace_main && ctx->thread_id == 0x1000) || trace_post_np) {
-        static std::mutex g_dispatch_mtx;
-        std::lock_guard<std::mutex> lock(g_dispatch_mtx);
-        std::cout << "[HLE #" << call_id << " tid=0x" << std::hex << ctx->thread_id << "] " << lib << "::" << name
-                  << " (0x" << std::uppercase << std::setfill('0') << std::setw(8) << nid << ") "
-                  << "LR=0x" << ctx->r[14]
-                  << " r0=0x" << ctx->r[0]
-                  << " r1=0x" << ctx->r[1]
-                  << " r2=0x" << ctx->r[2]
-                  << " r3=0x" << ctx->r[3] << std::dec << "\n";
-    }
-
-    thread_local uint32_t last_nid = 0;
-    thread_local uint32_t last_lr = 0;
-    thread_local uint32_t last_r0 = 0;
-    thread_local uint32_t last_r1 = 0;
-    thread_local int consecutive_count = 0;
-
-    if (nid != 0xEC94DFF7 && nid != 0xEE0DBED9 && nid != 0x9C0180E1 && nid != 0x4B675D05 &&
-        nid != 0xE9F973B1 && nid != 0xB110C123 && nid != 0x23F79274 && nid != 0xCDDD25FE &&
-        nid == last_nid && ctx->r[14] == last_lr && ctx->r[0] == last_r0 && ctx->r[1] == last_r1) {
-        consecutive_count++;
-        if (consecutive_count > 500) {
-            std::cerr << "[ERROR] Boucle infinie détectée sur NID 0x" << std::hex << nid
-                      << " (LR=0x" << ctx->r[14] << ", r0=0x" << ctx->r[0] << ") après " << consecutive_count << " appels consécutifs !\n";
-            std::abort();
-        }
+    if (__builtin_expect(fn_ptr != nullptr, 1)) {
+        (*fn_ptr)(ctx, mem);
     } else {
-        last_nid = nid;
-        last_lr = ctx->r[14];
-        last_r0 = ctx->r[0];
-        last_r1 = ctx->r[1];
-        consecutive_count = 1;
-    }
-
-    if (fn) {
-        fn(ctx, mem);
-    } else {
+        std::string lib = "UnknownLib", name = "UnknownFunc";
+        {
+            std::lock_guard<std::mutex> lock(g_registry_mtx);
+            auto iit = m_info.find(nid);
+            if (iit != m_info.end()) { lib = iit->second.library; name = iit->second.name; }
+        }
         std::cerr << "\n[-] ERREUR : NID non implémenté !\n";
         std::cerr << "   Bibliothèque : " << lib << "\n";
         std::cerr << "   Fonction     : " << name << "\n";

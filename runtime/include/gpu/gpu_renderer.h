@@ -12,9 +12,16 @@
 #include <cmath>
 
 #include <SDL2/SDL.h>
+#if defined(__SWITCH__)
+#include <switch.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <glad/glad.h>
+#else
 #define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glext.h>
+#endif
 #include "gpu/overlay_menu.h"
 
 struct GxmCtrlState {
@@ -30,8 +37,8 @@ struct GxmViewport {
     float y = 0.0f;
     float width = 960.0f;
     float height = 544.0f;
-    float nearz = 0.0f;
-    float farz = 1.0f;
+    float nearz = 0.5f; // SceGxm zOffset (0.5 => OpenGL [-1,1] NDC Z; 0.0 => D3D [0,1] NDC Z)
+    float farz = 0.5f;  // SceGxm zScale  (0.5 => OpenGL [-1,1] NDC Z; 1.0 => D3D [0,1] NDC Z)
 };
 
 struct GxmRegionClip {
@@ -70,8 +77,17 @@ enum class GxpParamRole : uint8_t {
     VsParamArray,
     UvOffset,
     UvScale,
+    UvOffset2,
+    UvScale2,
+    AlphaParam,
+    RendOffset,
+    FpParamArray,
+    CharaParam,
     ShadowSampler,
     MaskSampler,
+    HeightSampler,
+    BreakSampler,
+    BlendSampler,
     PrimarySampler,
     ShadowColor,
     FogColor,
@@ -90,13 +106,28 @@ struct GxpParamInfo {
     uint32_t res_index = 0;
 };
 
+struct GxmResolvedAttr {
+    uint16_t stream_index = 0;
+    uint16_t offset = 0;
+    uint16_t stride = 0;
+    uint8_t format = 0;
+    uint8_t comp_count = 0;
+    uint8_t kind = 0; // 1=POS, 2=UV0, 3=COL, 4=NORM, 5=BWGT, 6=BIDX, 7=UV2
+};
+
 struct GxmVertexProgramState {
     uint32_t prog_va = 0;
     uint32_t gxp_va = 0;
     std::vector<GxmAttrDesc> attributes;
     std::vector<GxmStreamDesc> streams;
     std::vector<GxpParamInfo> params;
-    bool has_uv_xform_param = false;
+    std::vector<GxpParamInfo> active_uniforms;
+    std::vector<GxmResolvedAttr> resolved_attrs;
+    bool has_uv = false;
+    bool has_normal = false;
+    bool has_skin = false;
+    bool has_uv2 = false;
+    bool has_uv2_xform_param = false;
 };
 
 struct GxmFragmentProgramState {
@@ -105,6 +136,7 @@ struct GxmFragmentProgramState {
     uint32_t blend_info = 0;
     bool uses_native_color = false;
     std::vector<GxpParamInfo> params;
+    std::vector<GxpParamInfo> active_params;
 };
 
 struct GxmTextureState {
@@ -143,8 +175,18 @@ struct GxmFboState {
 
 class GPURenderer {
 private:
+#if defined(__SWITCH__)
+    NWindow* m_nwin = nullptr;
+    EGLDisplay m_egl_display = EGL_NO_DISPLAY;
+    EGLContext m_egl_context = EGL_NO_CONTEXT;
+    EGLSurface m_egl_surface = EGL_NO_SURFACE;
+    PadState m_pad{};
+    bool m_prev_touch_down = false;
+    AppletOperationMode m_last_op_mode = AppletOperationMode_Handheld;
+#else
     SDL_Window* m_window = nullptr;
     SDL_GLContext m_gl_context = nullptr;
+#endif
     bool m_initialized = false;
     std::mutex m_mutex;
 
@@ -189,6 +231,7 @@ private:
     std::atomic<uint32_t> m_aa_mode{2};
     std::atomic<uint32_t> m_controller_layout{0}; // 0=PlayStation, 1=Xbox, 2=Nintendo, 3=Keyboard
     std::atomic<bool> m_swap_ab{false};           // Swap South/East (Confirm/Cancel)
+    std::atomic<bool> m_cpu_boost{false};         // Switch: 1.78GHz CPU Boost toggle
     GLuint m_aa_quad_vao = 0;
     GLuint m_fxaa_prog = 0;
     GLuint m_smaa_edge_prog = 0;
@@ -213,18 +256,19 @@ private:
 
     struct DefaultLocs {
         GLint uWVP = -1, uScreenSpace = -1, uUseWVP = -1, uRemapDepth = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
-        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1;
+        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1, uAlphaRef = -1, uUvXform = -1;
     } m_def_loc;
     struct StageLocs {
         GLint uWVP = -1, uModel = -1, uShadowMat = -1, uShadowMap = -1, uUseShadow = -1, uShadowColor = -1;
         GLint uUseFog = -1, uFogColor = -1, uFogParam = -1, uEyePos = -1, uLightDir = -1, uAlphaTest = -1;
-        GLint uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
+        GLint uRemapDepth = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1, uUvXform = -1;
     } m_stage_loc;
     struct CelLocs {
         GLint uWVP = -1, uModel = -1, uUseSkin = -1, uRemapDepth = -1, uOutlineWidth = -1, uBones = -1;
         GLint uUseLighting = -1, uIgnoreVertColor = -1, uIsOutline = -1, uColorAdd = -1, uEyePos = -1;
         GLint uLightDir = -1, uAlphaTest = -1, uFlipY = -1, uMatColor = -1, uTexture = -1, uHasTexture = -1;
-        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1;
+        GLint uMaskTexture = -1, uHasMaskTexture = -1, uPremulAlpha = -1, uUvXform = -1;
+        GLint uUseBreak = -1, uBreakTexture = -1, uHeightTexture = -1, uBreakWave = -1, uBreakEdgeColor = -1;
     } m_cel_loc;
 
     GLuint m_default_vao = 0;
@@ -240,8 +284,18 @@ private:
         bool has_uv = false;
         bool has_normal = false;
         bool has_skin = false;
+        float uv2_y_min = 0.0f;
+        float uv2_y_max = 0.0f;
     };
     std::unordered_map<uint64_t, StaticMeshEntry> m_mesh_cache;
+
+    struct FrameBreakInfo {
+        uint64_t frame = 0;
+        float wave = 0.0f;
+        float uv2_y_min = 0.0f;
+        float uv2_y_max = 0.0f;
+    };
+    std::unordered_map<uint64_t, FrameBreakInfo> m_frame_break_map;
 
     uint64_t m_frame_count = 0;
     uint64_t m_draw_count = 0;
@@ -279,6 +333,110 @@ private:
     std::atomic<bool> m_swap_interval_dirty{true};
     uint64_t m_last_stat_frame = 0;
     uint32_t m_current_fps = 0;
+    uint64_t m_perf_gl_ns = 0;
+    uint64_t m_perf_swap_ns = 0;
+    uint64_t m_perf_vtx_ns = 0;
+    uint64_t m_perf_unif_ns = 0;
+    uint64_t m_perf_drw_ns = 0;
+    uint64_t m_perf_draws_accum = 0;
+
+    // Bit-exact bone matrix palette cache (updated ONLY right after glUniformMatrix4fv(uBones))
+    float m_prev_bones_raw[64 * 16] = {};
+    uint32_t m_prev_bones_count = 0;
+    uint32_t m_prev_bones_stride = 0;
+    uint32_t m_prev_bones_uploaded_n = 0;
+    bool m_prev_bones_valid = false;
+    bool m_bones_gl_inited = false;
+
+    struct GlStateCache {
+        bool valid = false;
+        GLuint prog = 0;
+        GLuint vao = 0;
+        int active_tex = -1;
+        GLuint bound_tex[5] = {};
+        bool depth_test = false;
+        GLenum depth_func = GL_LEQUAL;
+        bool depth_mask = true;
+        bool cull_face = false;
+        GLenum cull_mode = GL_BACK;
+        bool poly_offset = false;
+        bool stencil_test = false;
+        GLenum stencil_func = GL_ALWAYS;
+        GLint stencil_ref = 0;
+        GLuint stencil_cmask = 0xFFu;
+        GLenum stencil_sfail = GL_KEEP;
+        GLenum stencil_dfail = GL_KEEP;
+        GLenum stencil_dpass = GL_KEEP;
+        GLuint stencil_wmask = 0;
+        bool blend = false;
+        GLenum blend_eq_rgb = GL_FUNC_ADD;
+        GLenum blend_eq_a = GL_FUNC_ADD;
+        GLenum blend_srgb = GL_ONE;
+        GLenum blend_drgb = GL_ZERO;
+        GLenum blend_sa = GL_ONE;
+        GLenum blend_da = GL_ZERO;
+        uint8_t color_mask = 0x0Fu;
+        bool scissor = false;
+        GLint scissor_x = 0, scissor_y = 0;
+        GLsizei scissor_w = 0, scissor_h = 0;
+        void invalidate() {
+            valid = false;
+            prog = 0;
+            vao = 0;
+            active_tex = -1;
+            for (int i = 0; i < 5; ++i) bound_tex[i] = 0;
+        }
+    } m_gl_cache;
+
+    // Per-program uniform shadow caches (GL uniform values belong to each program object and
+    // cannot be clobbered by other programs such as overlay or AA post-process).
+    struct DefUnifCache {
+        bool valid = false;
+        float uWVP[16] = {};
+        bool has_wvp = false;
+        GLint uScreenSpace = -1, uUseWVP = -1, uRemapDepth = -1, uFlipY = -1;
+        GLint uPremulAlpha = -1, uHasMaskTexture = -1, uHasTexture = -1;
+        float uAlphaRef = -1.0f;
+        float uMatColor[4] = {-1,-1,-1,-1};
+        float uUvXform[4] = {1,1,0,0};
+    } m_def_ucache;
+
+    struct StageUnifCache {
+        bool valid = false;
+        float uWVP[16] = {}, uModel[16] = {}, uShadowMat[16] = {};
+        bool has_wvp = false;
+        GLint uUseShadow = -1, uUseFog = -1, uAlphaTest = -1, uRemapDepth = -1, uFlipY = -1, uHasTexture = -1;
+        float uShadowColor[4] = {-1,-1,-1,-1}, uFogColor[4] = {-1,-1,-1,-1}, uFogParam[4] = {-1,-1,-1,-1};
+        float uEyePos[3] = {-1e9f,-1e9f,-1e9f}, uMatColor[4] = {-1,-1,-1,-1};
+        float uUvXform[4] = {1,1,0,0};
+    } m_stage_ucache;
+
+    struct CelUnifCache {
+        bool valid = false;
+        float uWVP[16] = {}, uModel[16] = {};
+        bool has_wvp = false;
+        GLint uUseSkin = -1, uRemapDepth = -1, uUseLighting = -1, uIgnoreVertColor = -1, uIsOutline = -1;
+        GLint uAlphaTest = -1, uFlipY = -1, uPremulAlpha = -1, uHasMaskTexture = -1, uUseBreak = -1, uHasTexture = -1;
+        float uOutlineWidth = -1.0f, uBreakWave = -1e9f;
+        float uColorAdd[3] = {-1e9f,-1e9f,-1e9f}, uEyePos[3] = {-1e9f,-1e9f,-1e9f};
+        float uMatColor[4] = {-1,-1,-1,-1}, uBreakEdgeColor[3] = {-1,-1,-1};
+        float uUvXform[4] = {1,1,0,0};
+    } m_cel_ucache;
+
+    // Persistent-mapped double-half ring buffers for dynamic VBO/EBO (eliminates glMapBufferRange/Unmap per draw)
+    uint8_t* m_persist_vbo_ptr = nullptr;
+    size_t m_persist_vbo_half = 0;
+    size_t m_persist_vbo_off = 0;
+    int m_persist_vbo_cur_half = 0;
+    GLsync m_persist_vbo_fence[2] = {nullptr, nullptr};
+
+    uint8_t* m_persist_ebo_ptr = nullptr;
+    size_t m_persist_ebo_half = 0;
+    size_t m_persist_ebo_off = 0;
+    int m_persist_ebo_cur_half = 0;
+    GLsync m_persist_ebo_fence[2] = {nullptr, nullptr};
+    bool m_persist_inited = false;
+    bool m_persist_ok = false;
     std::string m_pending_title;
     std::mutex m_title_mtx;
     std::chrono::steady_clock::time_point m_next_frame_time;
@@ -291,12 +449,15 @@ private:
     bool m_kb_tab_next = false;
     bool m_kb_escape = false;
     bool m_was_renaming = false;
+    std::string m_last_error;
 
 public:
     static GPURenderer& instance();
 
     bool init(uint32_t width = 1280, uint32_t height = 720, bool fullscreen = false, uint32_t fps_limit = 60, bool vsync = true, float render_scale = 2.0f);
     void shutdown();
+    const std::string& last_error() const { return m_last_error; }
+    bool is_initialized() const { return m_initialized; }
 
     void set_render_scale(float scale);
     void set_fullscreen(bool fs);
@@ -306,6 +467,7 @@ public:
     void set_aa_mode(uint32_t mode);
     void set_controller_layout(uint32_t layout);
     void set_swap_ab(bool swap_ab);
+    void set_cpu_boost(bool enable);
     uint32_t get_aa_mode() const { return m_aa_mode.load(std::memory_order_acquire); }
     uint32_t get_controller_layout() const { return m_controller_layout.load(std::memory_order_acquire); }
     bool get_swap_ab() const { return m_swap_ab.load(std::memory_order_acquire); }
@@ -346,8 +508,13 @@ public:
     void end_scene();
     void swap_buffers();
     void save_screenshot(const std::string& path);
+    bool is_title_reached() const { return m_title_reached.load(std::memory_order_acquire); }
 
 private:
+    std::atomic<bool> m_title_reached{false};
+    void make_gl_current_unlocked();
+    void release_gl_current_unlocked();
+    void get_drawable_size_unlocked(int& dw, int& dh) const;
     void save_screenshot_unlocked(const std::string& path);
     void save_rgba_bmp(const std::string& path, const uint8_t* rgba, uint32_t w, uint32_t h);
     void init_default_shaders();

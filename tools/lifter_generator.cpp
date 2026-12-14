@@ -1240,7 +1240,11 @@ int main(int argc, char** argv) {
                 if (dt.op_count >= 2 && dt.operands[0].type == ARM_OP_REG && dt.operands[1].type == ARM_OP_MEM) {
                     int rt = capstone_reg_to_index(dt.operands[0].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[1], pc_curr);
-                    recomp_out << "    " << reg_name(rt) << " = mem.read32(" << mem_expr << ");\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        g_exclusive_monitor.mark_exclusive(_ex_addr, ctx->thread_id);\n";
+                    recomp_out << "        " << reg_name(rt) << " = mem.read32(_ex_addr);\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
@@ -1251,7 +1255,11 @@ int main(int argc, char** argv) {
                 if (dt.op_count >= 2 && dt.operands[0].type == ARM_OP_REG && dt.operands[1].type == ARM_OP_MEM) {
                     int rt = capstone_reg_to_index(dt.operands[0].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[1], pc_curr);
-                    recomp_out << "    " << reg_name(rt) << " = mem.read8(" << mem_expr << ");\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        g_exclusive_monitor.mark_exclusive(_ex_addr, ctx->thread_id);\n";
+                    recomp_out << "        " << reg_name(rt) << " = mem.read8(_ex_addr);\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
@@ -1262,7 +1270,11 @@ int main(int argc, char** argv) {
                 if (dt.op_count >= 2 && dt.operands[0].type == ARM_OP_REG && dt.operands[1].type == ARM_OP_MEM) {
                     int rt = capstone_reg_to_index(dt.operands[0].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[1], pc_curr);
-                    recomp_out << "    " << reg_name(rt) << " = mem.read16(" << mem_expr << ");\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        g_exclusive_monitor.mark_exclusive(_ex_addr, ctx->thread_id);\n";
+                    recomp_out << "        " << reg_name(rt) << " = mem.read16(_ex_addr);\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
@@ -1274,8 +1286,15 @@ int main(int argc, char** argv) {
                     int rd = capstone_reg_to_index(dt.operands[0].reg);
                     int rt = capstone_reg_to_index(dt.operands[1].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[2], pc_curr);
-                    recomp_out << "    mem.write32(" << mem_expr << ", " << reg_name(rt) << ");\n";
-                    recomp_out << "    " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        if (g_exclusive_monitor.check_and_clear_exclusive(_ex_addr, ctx->thread_id)) {\n";
+                    recomp_out << "            mem.write32(_ex_addr, " << reg_name(rt) << ");\n";
+                    recomp_out << "            " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "        } else {\n";
+                    recomp_out << "            " << reg_name(rd) << " = 1;\n";
+                    recomp_out << "        }\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
@@ -1287,8 +1306,15 @@ int main(int argc, char** argv) {
                     int rd = capstone_reg_to_index(dt.operands[0].reg);
                     int rt = capstone_reg_to_index(dt.operands[1].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[2], pc_curr);
-                    recomp_out << "    mem.write8(" << mem_expr << ", " << reg_name(rt) << " & 0xFF);\n";
-                    recomp_out << "    " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        if (g_exclusive_monitor.check_and_clear_exclusive(_ex_addr, ctx->thread_id)) {\n";
+                    recomp_out << "            mem.write8(_ex_addr, " << reg_name(rt) << " & 0xFF);\n";
+                    recomp_out << "            " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "        } else {\n";
+                    recomp_out << "            " << reg_name(rd) << " = 1;\n";
+                    recomp_out << "        }\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
@@ -1300,14 +1326,21 @@ int main(int argc, char** argv) {
                     int rd = capstone_reg_to_index(dt.operands[0].reg);
                     int rt = capstone_reg_to_index(dt.operands[1].reg);
                     std::string mem_expr = format_mem_operand(dt.operands[2], pc_curr);
-                    recomp_out << "    mem.write16(" << mem_expr << ", " << reg_name(rt) << " & 0xFFFF);\n";
-                    recomp_out << "    " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "    {\n";
+                    recomp_out << "        uint32_t _ex_addr = " << mem_expr << ";\n";
+                    recomp_out << "        if (g_exclusive_monitor.check_and_clear_exclusive(_ex_addr, ctx->thread_id)) {\n";
+                    recomp_out << "            mem.write16(_ex_addr, " << reg_name(rt) << " & 0xFFFF);\n";
+                    recomp_out << "            " << reg_name(rd) << " = 0;\n";
+                    recomp_out << "        } else {\n";
+                    recomp_out << "            " << reg_name(rd) << " = 1;\n";
+                    recomp_out << "        }\n";
+                    recomp_out << "    }\n";
                 } else {
                     recomp_out << "    lifter_unimplemented_opcode(0x" << std::hex << pc_curr << ", 0x" << di.raw_op << ", \"" << di.mnem << "\", \"" << di.op_str << "\");\n";
                 }
             }
             else if (di.mnem == "clrex") {
-                recomp_out << "    // CLREX - NOP\n";
+                recomp_out << "    g_exclusive_monitor.clear_exclusive(ctx->thread_id);\n";
             }
             else if (di.mnem.rfind("vcmp", 0) == 0) {
                 recomp_out << "    // VCMP / VCMPE\n";
